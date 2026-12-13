@@ -9,9 +9,9 @@ Security-conscious, cost-aware **AWS CDK constructs for Python**, together with 
 runtime code** they deploy. It is built for small teams running e-commerce and restaurant workloads
 who want production-style defaults without assembling 15 services by hand.
 
-> **Status: alpha (0.2.0).** Everything is unit-tested, synthesized and checked with cdk-nag in
+> **Status: alpha (0.2.1).** The included examples and runtime paths are tested, synthesized and checked with cdk-nag in
 > CI, but the toolkit **has not been deployed to or load-tested in a real AWS account by the
-> maintainer**, and has had no external security audit. Review the generated CloudFormation
+> maintainer**, and has no independent human security certification. An independent automated review and its limits are documented in [the audit report](docs/audit-2026-12-13.md). Review the generated CloudFormation
 > (`cdk diff`) and test in a sandbox account before using it with real data.
 
 ## Why this toolkit
@@ -24,8 +24,8 @@ poison message forever. This toolkit ships both halves and tests them together:
 | What | How it helps |
 | --- | --- |
 | **Infrastructure + runtime in one package** | Patterns deploy handler code from `cdk_toolkit.runtime` (stdlib + boto3 only, no bundling or Docker). The same code is importable in your own Lambdas. |
-| **Shopify webhook ingestion** | Constant-time HMAC verification over raw bytes, secret rotation, shop and topic allowlists, de-duplication by webhook ID, claim-check for large payloads, EventBridge fan-out. |
-| **Generic restaurant order pipeline** | Validated orders in integer minor units, an explicit status state machine with optimistic concurrency, exactly-once persistence, and `order.received` / `order.status_changed` events. No customer personal data is stored. |
+| **Shopify webhook ingestion** | Constant-time HMAC verification over raw bytes, secret rotation, shop and topic allowlists, delivery-ID deduplication (optional body-hash mode), claim-check for large payloads, EventBridge fan-out. |
+| **Generic restaurant order pipeline** | Validated orders in integer minor units, an explicit status state machine with optimistic concurrency, conditional persistence, and a transactional outbox for `order.received` / `order.status_changed` events. Free text can contain personal data. |
 | **Idempotency, retries and error handling** | DynamoDB leases with TTL, capped exponential backoff with full jitter, SQS partial batch failures that separate permanent and transient errors, EventBridge `FailedEntryCount` checks. |
 | **Misconfiguration caught at synth time** | For example: SQS visibility timeout shorter than 6× the consumer timeout, invalid Fargate CPU/memory pairs, wildcard GitHub OIDC subjects, unauthenticated API routes without a stated reason. |
 | **cdk-nag clean by default** | All examples pass the AWS Solutions rule pack in CI. Every exception is narrow and has a written reason (see [docs/security.md](docs/security.md)). |
@@ -60,7 +60,7 @@ See [docs/constructs.md](docs/constructs.md) for parameters and defaults, and
 
 ## Installation
 
-Requirements: Python 3.11–3.13 and Node.js 20+ (needed by the CDK's jsii runtime). AWS
+Requirements: Python 3.11–3.13, aws-cdk-lib >= 2.279, and Node.js 22+ (needed by the CDK's jsii runtime). AWS
 credentials are **not** needed to install, test or synthesize.
 
 ```sh
@@ -68,7 +68,7 @@ credentials are **not** needed to install, test or synthesize.
 pip install cdk-infrastructure-toolkit
 
 # From GitHub today
-pip install "git+https://github.com/moka95/aws-cdk-infrastructure-toolkit.git@v0.2.0"
+pip install "git+https://github.com/moka95/aws-cdk-infrastructure-toolkit.git@v0.2.1"
 
 # With cdk-nag support
 pip install "cdk-infrastructure-toolkit[nag]"
@@ -105,7 +105,8 @@ from cdk_toolkit.runtime.idempotency import IdempotencyStore
 from cdk_toolkit.runtime.retry import call_with_retry
 
 store = IdempotencyStore("my-idempotency-table")
-result, was_duplicate = store.run_once(f"payment#{payment_id}", lambda: charge(payment_id))
+# fn must tolerate retries. Use the payment provider's idempotency key for real charges.
+result, was_duplicate = store.run_once("demo#job-1", lambda: {"processed": True})
 ```
 
 ## Examples
@@ -130,9 +131,10 @@ Deployment creates billable resources. Read [docs/deployment.md](docs/deployment
 
 ```sh
 python3 -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"
+pip install --upgrade pip
+pip install -r requirements-dev.lock -e ".[dev]"
 ruff check .
-pytest --cov=cdk_toolkit            # 146 tests: CDK assertions, cdk-nag, moto-backed runtime tests
+pytest --cov=cdk_toolkit            # CDK assertions, cdk-nag, moto-backed runtime tests
 bandit -c pyproject.toml -r src examples
 pip-audit
 python -m build && twine check dist/*

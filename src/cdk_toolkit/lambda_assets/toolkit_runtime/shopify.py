@@ -65,7 +65,10 @@ def verify_hmac(body: bytes, received: str | None, secrets: str | Iterable[str])
     candidates = [s for s in candidates if s]
     if not candidates:
         return False
-    received_bytes = received.strip().encode("ascii", errors="ignore")
+    try:
+        received_bytes = received.strip().encode("ascii")
+    except UnicodeEncodeError:
+        return False
     matched = False
     for secret in candidates:
         expected = compute_hmac(secret, bytes(body)).encode("ascii")
@@ -94,13 +97,13 @@ def parse_metadata(headers: Mapping[str, str]) -> WebhookMetadata:
     shop = lower.get(SHOP_DOMAIN_HEADER, "").strip().lower()
     webhook_id = lower.get(WEBHOOK_ID_HEADER, "").strip()
     event_id = lower.get(EVENT_ID_HEADER, "").strip() or None
-    if not _TOPIC.match(topic):
+    if len(topic) > 128 or not _TOPIC.fullmatch(topic):
         raise WebhookHeaderError("missing or invalid X-Shopify-Topic")
-    if not _SHOP_DOMAIN.match(shop):
+    if not _SHOP_DOMAIN.fullmatch(shop):
         raise WebhookHeaderError("missing or invalid X-Shopify-Shop-Domain")
-    if not _WEBHOOK_ID.match(webhook_id):
+    if not _WEBHOOK_ID.fullmatch(webhook_id):
         raise WebhookHeaderError("missing or invalid X-Shopify-Webhook-Id")
-    if event_id is not None and not _WEBHOOK_ID.match(event_id):
+    if event_id is not None and not _WEBHOOK_ID.fullmatch(event_id):
         raise WebhookHeaderError("invalid X-Shopify-Event-Id")
     return WebhookMetadata(
         topic=topic,

@@ -20,7 +20,7 @@ from .patterns import RestaurantOrderPipeline, ShopifyWebhookIngestion
 from .secrets import ManagedSecret
 from .storage import SecureBucket
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "CostAwarenessAspect",

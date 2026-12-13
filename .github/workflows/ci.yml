@@ -20,21 +20,24 @@ jobs:
   test:
     name: Test (Python ${{ matrix.python }})
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         python: ["3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: ${{ matrix.python }}
           cache: pip
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
       - run: python -m pip install --upgrade pip
-      - run: python -m pip install -e ".[dev]"
+      - run: python -m pip install -r requirements-dev.lock -e ".[dev]"
       - name: Lint
         run: ruff check .
       - name: Tests, cdk-nag checks and coverage
@@ -48,7 +51,7 @@ jobs:
           done
       - name: Upload coverage report
         if: matrix.python == '3.13'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: coverage
           path: coverage.xml
@@ -56,17 +59,20 @@ jobs:
   security:
     name: Security scans
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.13"
           cache: pip
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
       - run: python -m pip install --upgrade pip
-      - run: python -m pip install -e ".[dev]" detect-secrets
+      - run: python -m pip install -r requirements-dev.lock -e ".[dev]"
       - name: Bandit
         run: bandit -c pyproject.toml -r src examples
       - name: Dependency audit
@@ -77,12 +83,15 @@ jobs:
   package:
     name: Build and clean install
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.13"
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
       - run: python -m pip install --upgrade pip build twine
@@ -93,20 +102,8 @@ jobs:
           python -m venv /tmp/clean
           /tmp/clean/bin/pip install dist/*.whl
           cd /tmp
-          /tmp/clean/bin/python -I - <<'PY'
-          from aws_cdk import App, Stack
-          from cdk_toolkit import RestaurantOrderPipeline, ShopifyWebhookIngestion, __version__
-          from cdk_toolkit.runtime.shopify import compute_hmac, verify_hmac
-          app = App(outdir="/tmp/clean-out")
-          stack = Stack(app, "CleanInstall")
-          ShopifyWebhookIngestion(stack, "Shopify")
-          RestaurantOrderPipeline(stack, "Orders")
-          app.synth()
-          assert verify_hmac(b"x", compute_hmac("k", b"x"), "k")
-          print("clean install OK", __version__)
-          PY
-          ls /tmp/clean-out/asset.*/toolkit_runtime/handlers/shopify_webhook.py
-      - uses: actions/upload-artifact@v7
+          /tmp/clean/bin/python -I "$GITHUB_WORKSPACE/scripts/verify_wheel.py"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dist
           path: dist/

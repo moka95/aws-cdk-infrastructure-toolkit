@@ -358,3 +358,77 @@ def test_secret_cache_ttl_and_invalidate():
     assert cache.get("arn") == "value-3"
     cache.invalidate()
     assert client.calls == 3
+
+
+@pytest.mark.parametrize("field,value", [("order_id", "ord\n"), ("currency", "USD\n")])
+def test_identifiers_reject_trailing_newlines(field, value):
+    with pytest.raises(orders.OrderValidationError):
+        orders.validate_order(valid_order(**{field: value}))
+
+
+def test_unknown_nested_order_fields_are_rejected():
+    payload = valid_order()
+    payload["items"][0]["email"] = "buyer@example.com"
+    with pytest.raises(orders.OrderValidationError):
+        orders.validate_order(payload)
+
+
+def test_hmac_rejects_non_ascii_in_signature():
+    signature = shopify.compute_hmac(SECRET, BODY)
+    assert not shopify.verify_hmac(BODY, signature + "é", SECRET)
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_fifo_batch_stops_after_first_retryable_failure(explicit):
+    seen = []
+
+    def handle(record):
+        seen.append(record["messageId"])
+        if record["messageId"] == "bad":
+            raise TimeoutError()
+
+    records = [{"messageId": name, "eventSourceARN": "arn:aws:sqs:us-east-1:123:orders.fifo"}
+               for name in ("ok", "bad", "later")]
+    if explicit:
+        for record in records:
+            record.pop("eventSourceARN")
+    result = batch.process_sqs_batch({"Records": records}, handle, fifo=explicit)
+    assert seen == ["ok", "bad"]
+    assert result["batchItemFailures"] == [{"itemIdentifier": "bad"}, {"itemIdentifier": "later"}]
+
+
+def test_order_serialization_budget_prevents_dynamodb_and_event_overflows():
+    payload = valid_order()
+    payload["items"] = [{"sku": f"item-{i}", "name": "é" * 100, "quantity": 1, "unit_price": 1}
+                        for i in range(100)]
+    # Raw UTF-8 is small, but ensure_ascii serialization expands every non-ASCII character.
+    assert len(json.dumps(payload, ensure_ascii=False).encode()) < 64 * 1024
+    with pytest.raises(orders.OrderValidationError, match="60 KiB"):
+        orders.validate_order(payload)
+
+
+def test_unknown_modifier_fields_are_rejected():
+    payload = valid_order()
+    payload["items"][0]["modifiers"][0]["phone"] = "555-0100"
+    with pytest.raises(orders.OrderValidationError, match="unknown fields"):
+        orders.validate_order(payload)
+
+
+@pytest.mark.parametrize("header,value", [("X-Shopify-Topic", "orders/create\n"),
+                                          ("X-Shopify-Event-Id", "id\n")])
+def test_shopify_metadata_uses_full_string_validation(header, value):
+    # Whitespace around headers is intentionally normalized; internal newlines must fail.
+    with pytest.raises(shopify.WebhookHeaderError):
+        shopify.parse_metadata(headers(**{header: value + "x"}))
+
+
+def test_transaction_conflicts_are_distinguished_from_operational_failures():
+    from cdk_toolkit.lambda_assets.toolkit_runtime import outbox
+
+    error = FakeClientError("TransactionCanceledException")
+    assert not outbox.conditional_failure(error)
+    error.response["CancellationReasons"] = [{"Code": "ConditionalCheckFailed"}, {"Code": "None"}]
+    assert outbox.conditional_failure(error)
+    error.response["CancellationReasons"][1] = {"Code": "ProvisionedThroughputExceeded"}
+    assert not outbox.conditional_failure(error)
+    assert not outbox.conditional_failure(ValueError())

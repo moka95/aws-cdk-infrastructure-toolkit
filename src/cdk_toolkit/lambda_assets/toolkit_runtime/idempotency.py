@@ -166,7 +166,11 @@ class IdempotencyStore:
                 raise
 
     def run_once(self, key: str, fn: Callable[[], Any]) -> tuple[Any, bool]:
-        """Run ``fn`` at most once per key. Returns ``(result, was_duplicate)``.
+        """Suppress completed duplicates. Returns ``(result, was_duplicate)``.
+
+        This cannot guarantee at-most-once side effects: a crash after fn succeeds but before
+        complete, or work outliving its lease, can execute fn again. Use transactional writes
+        or the downstream service's idempotency key for payments and other external effects.
 
         Raises :class:`IdempotencyInProgressError` when another caller holds the lease.
         If ``fn`` raises, the claim is released and the error propagates.

@@ -36,7 +36,7 @@ class CostBudget(Construct):
         if not email_addresses and topic is None:
             raise ValueError("provide email_addresses and/or topic, otherwise nobody is notified")
         for value in (*actual_thresholds_percent, *(
-                [forecast_threshold_percent] if forecast_threshold_percent else [])):
+                [forecast_threshold_percent] if forecast_threshold_percent is not None else [])):
             require_range("threshold percent", value, 1, 1000)
         super().__init__(scope, construct_id)
 
@@ -55,8 +55,10 @@ class CostBudget(Construct):
             )
 
         notifications = [notification("ACTUAL", t) for t in sorted(set(actual_thresholds_percent))]
-        if forecast_threshold_percent:
+        if forecast_threshold_percent is not None:
             notifications.append(notification("FORECASTED", forecast_threshold_percent))
+        if not notifications:
+            raise ValueError("provide at least one actual or forecast notification")
         if len(notifications) > 5:
             raise ValueError("AWS Budgets supports at most 5 notifications per budget")
 

@@ -1,14 +1,7 @@
-"""SQS consumer that persists orders exactly once and publishes ``order.received``.
+"""SQS consumer: atomically persist each new order and its durable outbox event.
 
-* Invalid orders are permanent failures: an ``order.rejected`` event is published and the
-  message is acknowledged (it would never succeed on retry).
-* Transient failures (throttling, timeouts) are reported as batch item failures, retried by
-  SQS, and moved to the dead-letter queue after the queue's ``max_receive_count``.
-* Duplicate deliveries are detected with a conditional write. A record whose event was not yet
-  published (a crash between the write and the publish) is re-published on the retry, so no
-  ``order.received`` event is lost (at-least-once delivery to EventBridge consumers).
-
-Environment: ORDERS_TABLE, EVENT_BUS_NAME, ORDER_RETENTION_DAYS (optional TTL; 0 disables).
+Invalid/conflicting orders publish order.rejected before acknowledgement; publication failures
+retry through SQS. Duplicate inserts never replace order state or create another outbox event.
 """
 
 from __future__ import annotations
@@ -17,9 +10,10 @@ import json
 import logging
 import os
 import time
+import uuid
 from typing import Any
 
-from .. import orders
+from .. import orders, outbox
 from ..batch import PermanentError, process_sqs_batch, record_json
 from ..events import EventPublisher
 from ..retry import call_with_retry
@@ -44,9 +38,7 @@ def _publisher() -> EventPublisher:
 
 
 def _is_conditional_failure(exc: BaseException) -> bool:
-    response = getattr(exc, "response", None)
-    return isinstance(response, dict) and response.get("Error", {}).get(
-        "Code") == "ConditionalCheckFailedException"
+    return outbox.conditional_failure(exc)
 
 
 def _received_detail(order: orders.Order) -> dict:
@@ -74,28 +66,47 @@ def handle_record(record: dict) -> None:
         "location_id": {"S": order.location_id},
         "created_at": {"N": str(now)},
         "updated_at": {"N": str(now)},
-        "event_published": {"BOOL": False},
+        "version": {"N": "0"},
     }
     retention_days = int(os.environ.get("ORDER_RETENTION_DAYS", "0"))
     if retention_days > 0:
         item["expires_at"] = {"N": str(now + retention_days * 86400)}
+    pending = outbox.event_item("order.received", {**_received_detail(order), "version": 0})
+    token = uuid.uuid4().hex
     try:
-        call_with_retry(lambda: ddb.put_item(
-            TableName=table, Item=item, ConditionExpression="attribute_not_exists(pk)"))
+        call_with_retry(lambda: ddb.transact_write_items(
+            ClientRequestToken=token,
+            TransactItems=[{"Put": {"TableName": table, "Item": item,
+                "ConditionExpression": "attribute_not_exists(pk)"}}, outbox.put_action(pending)]))
     except Exception as exc:
         if not _is_conditional_failure(exc):
             raise
         existing = ddb.get_item(TableName=table, Key=key, ConsistentRead=True).get("Item", {})
+        if not existing:
+            # TTL/operator deletion can occur between the failed condition and the read.
+            # Retry intake instead of rejecting a new order as conflicting with nothing.
+            raise RuntimeError("order disappeared during duplicate check; retry intake") from exc
         if existing.get("fingerprint", {}).get("S") != order.fingerprint():
             raise PermanentError(f"order {order.key} already exists with different content"
                                  ) from exc
-        if existing.get("event_published", {}).get("BOOL", False):
-            logger.info("Duplicate order ignored", extra={"order_key": order.key})
-            return
-    call_with_retry(lambda: _publisher().publish("order.received", _received_detail(order)))
-    call_with_retry(lambda: ddb.update_item(
-        TableName=table, Key=key, UpdateExpression="SET event_published = :true",
-        ExpressionAttributeValues={":true": {"BOOL": True}}))
+        if existing.get("event_published") == {"BOOL": False}:
+            # Upgrade recovery: v0.2.0 persisted the order before publishing its initial event.
+            # Move that pending event into the outbox atomically; only one retry can do so.
+            try:
+                call_with_retry(lambda: ddb.transact_write_items(
+                    ClientRequestToken=token,
+                    TransactItems=[{"Update": {
+                        "TableName": table, "Key": key,
+                        "UpdateExpression": "SET event_published = :true",
+                        "ConditionExpression": "event_published = :false",
+                        "ExpressionAttributeValues": {":true": {"BOOL": True},
+                                                      ":false": {"BOOL": False}},
+                    }}, outbox.put_action(pending)]))
+            except Exception as legacy_exc:
+                if not _is_conditional_failure(legacy_exc):
+                    raise
+        logger.info("Duplicate order ignored", extra={"order_key": order.key})
+        return
     logger.info("Order received", extra={"order_key": order.key, "total": order.total})
 
 

@@ -21,3 +21,7 @@ htmlcov/
 *.swp
 .idea/
 .vscode/
+
+# Local application and profile drafts must never be published.
+CODEX_APPLICATION_DRAFT.md
+PROFILE_README.example.md

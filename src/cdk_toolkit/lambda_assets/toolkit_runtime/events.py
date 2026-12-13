@@ -49,7 +49,7 @@ class EventPublisher:
         }
         size = sum(len(str(v).encode("utf-8")) for v in entry.values())
         if size > MAX_ENTRY_BYTES:
-            raise ValueError(f"event entry is {size} bytes; the EventBridge limit is 256 KiB")
+            raise ValueError(f"event entry is {size} bytes; the toolkit entry limit is 256 KiB")
         return entry
 
     def publish(self, detail_type: str, detail: Mapping[str, Any]) -> str:

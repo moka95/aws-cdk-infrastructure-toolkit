@@ -1,64 +1,73 @@
 # Restaurant orders guide
 
-`RestaurantOrderPipeline` is a vendor-neutral order intake for restaurants: a POS, a kiosk or an
-online shop sends orders, and the kitchen is notified. It is a starting point, not a POS.
-
-## API
-
-All routes use IAM (SigV4) authorization. Give your client an IAM role with
-`execute-api:Invoke` on the API, and sign requests with an AWS SDK or `awscurl`.
+`RestaurantOrderPipeline` is a vendor-neutral order intake starting point. All routes use IAM
+(SigV4). Grant clients `execute-api:Invoke` only on the locations/routes they should access;
+the runtime does not implement tenant membership or role-based business authorization.
+Prices are supplied by the caller; this is not a trusted product catalog or payment system.
 
 | Method & path | Body | Result |
 | --- | --- | --- |
-| `POST /orders` | Order JSON (below) | `202` + computed totals; queued for processing |
-| `GET /locations/{location_id}/orders/{order_id}` | – | `200` order + status, or `404` |
-| `POST /locations/{location_id}/orders/{order_id}/status` | `{"status": "ACCEPTED", "expected_status": "RECEIVED"}` | `200`, or `409` on invalid or concurrent transitions |
-
-### Order payload (synthetic example)
+| `POST /orders` | Order JSON | `202` + totals; accepted by SQS, not yet persisted |
+| `GET /locations/{location_id}/orders/{order_id}` | – | `200` order, status, version, or `404` |
+| `POST /locations/{location_id}/orders/{order_id}/status` | `{"status":"ACCEPTED","expected_status":"RECEIVED"}` | `200` committed status and pending event; `409` for invalid/concurrent transitions |
 
 ```json
 {
-  "order_id": "ord-1001",
-  "location_id": "loc-downtown",
-  "channel": "takeaway",
-  "currency": "USD",
-  "customer_reference": "cust-42",
-  "tip": 150,
-  "notes": "No onions",
-  "items": [
-    {"sku": "burger-classic", "name": "Classic Burger", "quantity": 2, "unit_price": 1099,
-     "modifiers": [{"name": "Extra cheese", "price": 100}]}
-  ]
+  "order_id": "ord-1001", "location_id": "loc-downtown", "channel": "takeaway",
+  "currency": "USD", "customer_reference": "cust-42", "tip": 150, "notes": "No onions",
+  "items": [{"sku":"burger-classic","name":"Classic Burger","quantity":2,"unit_price":1099,
+             "modifiers":[{"name":"Extra cheese","price":100}]}]
 }
 ```
 
-Rules: amounts are integers in minor units (cents); `channel` is `dine_in`, `takeaway`,
-`delivery` or `online`; up to 100 line items with quantities 1–99. Unknown fields are rejected.
-`customer_reference` must be an opaque ID; names, phone numbers or emails are rejected by design.
+Amounts are integer minor units; channels are `dine_in`, `takeaway`, `delivery`, `online`.
+There may be 1–100 items, quantities 1–99. Unknown root, item and modifier fields are rejected.
+The normalized JSON representation must fit within 60 KiB, including JSON escaping.
+Currency validation checks three uppercase letters; it does not validate the ISO currency registry.
 
-`order_id` is chosen by the client and acts as the idempotency key per location. Sending the
-same order twice is safe. Sending different content under an existing ID produces
-`order.rejected`.
+Use opaque references. Free-text names, notes and metadata **can contain personal data**; the
+library does not detect or redact it. The same applies to identifiers that happen to be names
+or phone numbers. Restrict storage, logs, archives and subscriber access accordingly.
 
-## Events (source `toolkit.orders`)
+## Persistence and events
 
-| detail-type | When |
-| --- | --- |
-| `order.received` | Order persisted for the first time (the kitchen topic is notified) |
-| `order.rejected` | Invalid or conflicting order reached the processor |
-| `order.status_changed` | Status transition succeeded |
+A new order and `order.received` outbox record are written in one DynamoDB transaction.
+A status update and `order.status_changed` outbox record use another transaction, conditioned
+on the previous status. Matching duplicates do not replace the order or create another event;
+conflicting content emits `order.rejected`. A `202` does not resolve duplicate conflicts.
 
-## Operations
+The retained `.outbox` table has **no TTL**. `.outbox_dispatcher` scans it every minute, publishes
+each record, then deletes only that published record. Publication failures leave records for a
+later scheduled invocation. This adds approximately one minute of normal notification latency,
+plus processing time; there is no latency SLA. Transactions and scans add DynamoDB cost.
 
-- Alarms: API 5xx, Lambda errors and throttles, DLQ not empty, queue age, EventBridge target
-  failures. Pass `alarm_topic` to get notified.
-- Messages that fail 5 times with transient errors land in the DLQ. After fixing the cause,
-  redrive them from the SQS console (DLQ redrive); processing is idempotent.
-- `order_retention_days` sets a DynamoDB TTL (0 keeps orders forever). The table is retained
-  and deletion-protected by default.
+Events use source `toolkit.orders`. `order.received` and `order.status_changed` include a stable
+`detail.event_id` and an order `version` (initially 0). Deduplicate by event ID. Delivery can be
+duplicated, delayed or reordered: for example, a dispatcher can publish and crash before deletion,
+or two scheduled invocations can scan the same record. Consumers should compare versions or
+read current order state; kitchen subscribers must tolerate duplicates. `order.rejected` is
+published directly before acknowledging an invalid/conflicting SQS message and can also repeat.
 
-## Known limitations
+SQS retries and DLQs have finite retention. Operators must resolve alarms and redrive before
+expiration. `order_retention_days=0` keeps orders indefinitely; positive values enable asynchronous
+DynamoDB TTL deletion. Once an order is deleted, the same ID can be accepted again. Pending outbox
+events survive order TTL deletion and may describe an order that is no longer queryable.
 
-- No query by location and status yet (a GSI for kitchen displays is on the roadmap).
-- No payment handling; integrate your payment provider separately.
-- Kitchen notifications go to SNS (email or SMS subscriptions, or your own consumer).
+## Operations and upgrade from 0.2.0
+
+- Subscribe `alarm_topic`: API 5xx, Lambda errors/throttles, intake DLQ/age and event failure DLQ.
+- Watch outbox item count/backlog and dispatcher duration; scans are a simple small-workload
+  implementation. Sustained load or persistent failures can exceed one invocation's capacity.
+- A full outbox scan can contain sensitive order data. Limit operator permissions and consider
+  a sharded/indexed dispatcher before high-volume use. No throughput/load test has been performed.
+- Existing v0.2.0 orders with `event_published=false` are moved atomically to the outbox when their
+  intake message is redelivered. Operators must find and redrive any older unpublished records
+  whose SQS message is no longer available. Status events already lost by v0.2.0 cannot be recovered
+  automatically; reconstruct them from your own authoritative history if one exists.
+- Deploy the updated pattern and runtime together. Standalone handlers now require `OUTBOX_TABLE`
+  and the corresponding transaction grants. No migration or AWS deployment was performed here.
+- Queues, event bus/archive, orders and outbox are retained by default. Retention on stack deletion
+  does not prevent configured message/archive expiry. Retained resources still incur costs.
+
+Limitations: no location/status query, no payment handling, no guaranteed event order, no business
+catalog validation, and no tenant authorization beyond the IAM permissions you configure.

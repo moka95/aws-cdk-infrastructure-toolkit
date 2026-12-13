@@ -60,16 +60,24 @@ def _publish(meta: shopify.WebhookMetadata, body: bytes) -> dict[str, Any]:
         "triggered_at": meta.triggered_at,
         "payload_sha256": hashlib.sha256(body).hexdigest(),
     }
-    if len(body) <= INLINE_PAYLOAD_LIMIT:
+    publisher = EventPublisher(os.environ["EVENT_BUS_NAME"], EVENT_SOURCE,
+                               client=_client("events"))
+    inline = len(body) <= INLINE_PAYLOAD_LIMIT
+    if inline:
         detail["payload"] = json.loads(body)
-    else:
-        key = f"shopify/{meta.shop_domain}/{meta.topic}/{meta.webhook_id}.json"
+        try:
+            publisher.build_entry(f"shopify.{meta.topic}", detail)
+        except ValueError:
+            # JSON escaping can expand a small UTF-8 body beyond the event entry limit.
+            del detail["payload"]
+            inline = False
+    if not inline:
+        digest = detail["payload_sha256"]
+        key = f"shopify/{digest}.json"
         call_with_retry(lambda: _client("s3").put_object(
             Bucket=os.environ["PAYLOAD_BUCKET"], Key=key, Body=body,
             ContentType="application/json"))
         detail["payload_s3"] = {"bucket": os.environ["PAYLOAD_BUCKET"], "key": key}
-    publisher = EventPublisher(os.environ["EVENT_BUS_NAME"], EVENT_SOURCE,
-                               client=_client("events"))
     event_id = call_with_retry(lambda: publisher.publish(f"shopify.{meta.topic}", detail))
     return {"event_id": event_id}
 
@@ -107,7 +115,11 @@ def handler(event: dict, context: Any = None) -> dict:
         return http.json_response(200, {"status": "ignored"})
 
     store = IdempotencyStore(os.environ["IDEMPOTENCY_TABLE"], client=_client("dynamodb"))
-    claim = store.claim(meta.idempotency_key)
+    # Shopify authenticates only the body; delivery IDs, shop and topic are unsigned.
+    # Bind replay deduplication to authenticated bytes, independent of mutable headers.
+    key = (f"shopify-body#{hashlib.sha256(body).hexdigest()}"
+           if os.environ.get("DEDUPLICATE_PAYLOADS", "false") == "true" else meta.idempotency_key)
+    claim = store.claim(key)
     if claim.status is ClaimStatus.COMPLETED:
         return http.json_response(200, {"status": "duplicate"})
     if claim.status is ClaimStatus.IN_PROGRESS:

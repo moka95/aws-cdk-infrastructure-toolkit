@@ -1,7 +1,7 @@
 # Optional sandbox deployment
 
 **Deploying creates billable AWS resources.** The maintainer has not deployed these examples as
-part of the 0.2.0 release validation; only synthesis, unit tests and cdk-nag checks are
+part of the 0.2.x release validation; only synthesis, unit tests and cdk-nag checks are
 automated. Use an isolated sandbox account with a budget, never production.
 
 Cost notes for the examples:
@@ -63,3 +63,6 @@ steps:
       aws-region: REGION
   - run: npx aws-cdk@2 deploy --require-approval broadening --app "python app.py"
 ```
+
+For 0.2.1, order events use an additional retained outbox table and a scheduled Lambda. Review
+transaction/scan costs and [upgrade recovery](restaurant-orders.md) before replacing existing handlers.

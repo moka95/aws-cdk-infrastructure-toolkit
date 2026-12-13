@@ -1,7 +1,7 @@
 """Example worker. Invoke only with non-sensitive demo data, e.g. {"request_id": "demo-1"}.
 
 Idempotent: the DynamoDB write is conditional on the request ID, and the S3 key is derived from
-it, so retrying the same request does not create duplicates.
+it, so retries use the same logical keys. A versioned bucket may retain repeated object versions.
 """
 
 import json
@@ -16,7 +16,7 @@ def handler(event, context):
     from botocore.exceptions import ClientError
 
     request_id = str((event or {}).get("request_id", ""))
-    if not _ID.match(request_id):
+    if not _ID.fullmatch(request_id):
         raise ValueError("request_id must match ^[A-Za-z0-9_-]{1,64}$")
     try:
         boto3.client("dynamodb").put_item(

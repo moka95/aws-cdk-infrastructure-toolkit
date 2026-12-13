@@ -1,6 +1,6 @@
 """Generic restaurant order model: validation, totals and status transitions.
 
-Deliberately stores no customer personal data: callers pass an opaque ``customer_reference``.
+Callers should use an opaque ``customer_reference`` and avoid personal data in free text.
 Money is always integer minor units (e.g. cents) to avoid floating-point rounding errors.
 """
 
@@ -21,6 +21,7 @@ MAX_LINE_ITEMS = 100
 MAX_QUANTITY = 99
 MAX_MODIFIERS = 20
 MAX_UNIT_PRICE = 1_000_000  # minor units
+MAX_SERIALIZED_BYTES = 60 * 1024
 MAX_TEXT = 500
 
 
@@ -150,10 +151,10 @@ def validate_order(payload: Any) -> Order:
         errors.append(f"unknown fields: {', '.join(unknown)}")
 
     order_id = payload.get("order_id")
-    if not isinstance(order_id, str) or not _ID.match(order_id):
+    if not isinstance(order_id, str) or not _ID.fullmatch(order_id):
         errors.append("order_id must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
     location_id = payload.get("location_id")
-    if not isinstance(location_id, str) or not _ID.match(location_id):
+    if not isinstance(location_id, str) or not _ID.fullmatch(location_id):
         errors.append("location_id must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
     try:
         channel = Channel(payload.get("channel"))
@@ -161,7 +162,7 @@ def validate_order(payload: Any) -> Order:
         errors.append(f"channel must be one of {', '.join(c.value for c in Channel)}")
         channel = Channel.ONLINE
     currency = payload.get("currency")
-    if not isinstance(currency, str) or not _CURRENCY.match(currency):
+    if not isinstance(currency, str) or not _CURRENCY.fullmatch(currency):
         errors.append("currency must be an ISO 4217 code such as USD")
 
     raw_items = payload.get("items")
@@ -174,8 +175,10 @@ def validate_order(payload: Any) -> Order:
         if not isinstance(raw, dict):
             errors.append(f"{prefix} must be an object")
             continue
+        if set(raw) - {"sku", "name", "quantity", "unit_price", "modifiers"}:
+            errors.append(f"{prefix} contains unknown fields")
         sku = raw.get("sku")
-        if not isinstance(sku, str) or not _SKU.match(sku):
+        if not isinstance(sku, str) or not _SKU.fullmatch(sku):
             errors.append(f"{prefix}.sku is invalid")
         name = _text(raw.get("name"), f"{prefix}.name", errors)
         quantity = _int(raw.get("quantity"), f"{prefix}.quantity", 1, MAX_QUANTITY, errors)
@@ -190,6 +193,8 @@ def validate_order(payload: Any) -> Order:
             if not isinstance(mod, dict):
                 errors.append(f"{prefix}.modifiers[{j}] must be an object")
                 continue
+            if set(mod) - {"name", "price"}:
+                errors.append(f"{prefix}.modifiers[{j}] contains unknown fields")
             modifiers.append(Modifier(
                 name=_text(mod.get("name"), f"{prefix}.modifiers[{j}].name", errors),
                 price=_int(mod.get("price", 0), f"{prefix}.modifiers[{j}].price", 0,
@@ -201,7 +206,7 @@ def validate_order(payload: Any) -> Order:
     notes = _text(payload.get("notes"), "notes", errors, required=False, max_len=MAX_TEXT)
     customer_reference = payload.get("customer_reference")
     if customer_reference is not None and (
-        not isinstance(customer_reference, str) or not _ID.match(customer_reference)
+        not isinstance(customer_reference, str) or not _ID.fullmatch(customer_reference)
     ):
         errors.append("customer_reference must be an opaque identifier, not personal data")
     metadata = payload.get("metadata", {})
@@ -214,11 +219,14 @@ def validate_order(payload: Any) -> Order:
 
     if errors:
         raise OrderValidationError(errors)
-    return Order(
+    order = Order(
         order_id=str(order_id), location_id=str(location_id), channel=channel,
         currency=str(currency), items=tuple(items), tip=tip, notes=notes,
         customer_reference=customer_reference, metadata=dict(metadata),
     )
+    if len(json.dumps(order.to_dict(), separators=(",", ":")).encode()) > MAX_SERIALIZED_BYTES:
+        raise OrderValidationError(["serialized order must not exceed 60 KiB"])
+    return order
 
 
 def check_transition(current: OrderStatus | str, target: OrderStatus | str) -> OrderStatus:

@@ -20,8 +20,7 @@ from .compute import MonitoredFunction
 # AWS services that publish operational notifications to SNS. A topic encrypted with the
 # AWS-managed ``alias/aws/sns`` key cannot receive messages from them, so a customer-managed key
 # with an explicit key policy is required.
-_PUBLISHING_SERVICES = ("cloudwatch.amazonaws.com", "events.amazonaws.com",
-                        "budgets.amazonaws.com")
+_PUBLISHING_SERVICES = ("cloudwatch.amazonaws.com", "budgets.amazonaws.com")
 
 
 class NotificationTopic(Construct):
@@ -92,6 +91,7 @@ class ResilientQueue(Construct):
         retention_days: int = 4,
         dlq_retention_days: int = 14,
         fifo: bool = False,
+        removal_policy: RemovalPolicy = RemovalPolicy.RETAIN,
         encryption_key: kms.IKey | None = None,
         max_message_age_alarm_seconds: int = 900,
         alarm_topic: sns.ITopic | None = None,
@@ -108,7 +108,7 @@ class ResilientQueue(Construct):
         self.dead_letter_queue = sqs.Queue(
             self, "DeadLetterQueue", fifo=fifo or None, encryption=encryption,
             encryption_master_key=encryption_key, enforce_ssl=True,
-            retention_period=Duration.days(dlq_retention_days),
+            retention_period=Duration.days(dlq_retention_days), removal_policy=removal_policy,
         )
         self.queue = sqs.Queue(
             self, "Queue", fifo=fifo or None, encryption=encryption,
@@ -116,6 +116,7 @@ class ResilientQueue(Construct):
             visibility_timeout=Duration.seconds(visibility_timeout_seconds),
             retention_period=Duration.days(retention_days),
             receive_message_wait_time=Duration.seconds(20),
+            removal_policy=removal_policy,
             content_based_deduplication=True if fifo else None,
             dead_letter_queue=sqs.DeadLetterQueue(max_receive_count=max_receive_count,
                                                   queue=self.dead_letter_queue),
@@ -155,14 +156,19 @@ class ResilientQueue(Construct):
         """Subscribe a Lambda function with ``ReportBatchItemFailures`` enabled."""
         fn = consumer.function if isinstance(consumer, MonitoredFunction) else consumer
         if isinstance(consumer, MonitoredFunction):
-            needed = consumer.timeout.to_seconds() * 6
+            needed = consumer.timeout.to_seconds() * 6 + max_batching_window_seconds
             if self.visibility_timeout_seconds < needed:
                 raise ValueError(
                     f"queue visibility timeout ({self.visibility_timeout_seconds}s) must be at "
                     f"least 6x the function timeout ({needed}s); otherwise messages are "
                     "redelivered while still being processed"
                 )
+        require_range("max_batching_window_seconds", max_batching_window_seconds, 0, 300)
         require_range("batch_size", batch_size, 1, 10 if self.queue.fifo else 10000)
+        if self.queue.fifo and max_batching_window_seconds:
+            raise ValueError("FIFO queues do not support a batching window")
+        if batch_size > 10 and max_batching_window_seconds < 1:
+            raise ValueError("batch_size > 10 requires a batching window of at least 1 second")
         if max_concurrency is not None:
             require_range("max_concurrency", max_concurrency, 2, 1000)
         fn.add_event_source(event_sources.SqsEventSource(

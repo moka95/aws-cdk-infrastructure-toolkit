@@ -1,3 +1,6 @@
+> Historical v0.2.0 handoff. Claims below are superseded by the independent review in
+> `docs/audit-2026-12-13.md`, particularly event delivery, privacy and replay guarantees.
+
 # Handoff: v0.2.0
 
 Date: 2026-12-13 · Repository: https://github.com/moka95/aws-cdk-infrastructure-toolkit
@@ -58,7 +61,7 @@ https://github.com/moka95/aws-cdk-infrastructure-toolkit/actions/runs/4909992089
 | Bandit 1.9.4 on `src/` + `examples/` (2,616 LOC) | 0 issues at any severity |
 | pip-audit | No known vulnerabilities in installed dependencies |
 | detect-secrets 1.5.0 (all tracked files) | 5 hits, all synthetic test placeholders (`"testing"`, `"synthetic-test-secret"`), recorded in `.secrets.baseline` |
-| Manual grep for AWS/GitHub/Shopify keys, private keys, your email, FunnFindz/Sandwich Karake | none found |
+| Manual grep for AWS/GitHub/Shopify keys, private keys, personal contact information and business identifiers | none found |
 | cdk-nag 3.1.0 AWS Solutions | clean; 8 narrowly scoped, justified acknowledgements listed in `docs/security.md` |
 
 Privacy: commits use the GitHub noreply address `12686783+moka95@users.noreply.github.com`

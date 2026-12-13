@@ -12,4 +12,4 @@ Modules:
 * ``events`` - EventBridge publishing that checks for partial failures.
 """
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"

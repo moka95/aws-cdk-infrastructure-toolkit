@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from aws_cdk import CfnOutput, RemovalPolicy
+from aws_cdk import CfnOutput, RemovalPolicy, Stack
 from aws_cdk import aws_apigatewayv2 as apigw
 from aws_cdk import aws_events as events
+from aws_cdk import aws_iam as iam
 from aws_cdk import aws_secretsmanager as secretsmanager
 from aws_cdk import aws_sns as sns
 from constructs import Construct
@@ -15,6 +16,7 @@ from ..api import SecureHttpApi
 from ..compute import MonitoredFunction
 from ..database import IdempotencyTable
 from ..events import EventBusWithArchive
+from ..lambda_assets.toolkit_runtime.shopify import _SHOP_DOMAIN, _TOPIC
 from ..secrets import ManagedSecret
 from ..storage import SecureBucket
 from ._assets import runtime_code
@@ -29,7 +31,7 @@ class ShopifyWebhookIngestion(Construct):
     the raw body (constant time, supports secret rotation), validates headers, enforces optional
     shop/topic allowlists, de-duplicates by webhook ID, and publishes ``shopify.<topic>`` events
     (source ``toolkit.shopify``). Payloads larger than 200 KiB are stored in S3 and referenced
-    (claim-check pattern). It responds quickly so Shopify's delivery timeout is not exceeded.
+    (claim-check pattern). Measure AWS call latency against Shopify's delivery timeout.
 
     Consumers subscribe with ``event_bus.route_to_function(...)`` on ``self.events``.
     Shopify may still deliver an event more than once; downstream consumers must be idempotent.
@@ -49,11 +51,15 @@ class ShopifyWebhookIngestion(Construct):
         throttling_rate_limit: int = 50,
         throttling_burst_limit: int = 100,
         payload_retention_days: int = 30,
+        deduplicate_payloads: bool = False,
     ) -> None:
         require_range("payload_retention_days", payload_retention_days, 1, 3650)
         for domain in allowed_shop_domains:
-            if not domain.endswith(".myshopify.com"):
+            if not _SHOP_DOMAIN.fullmatch(domain.lower()):
                 raise ValueError(f"shop domains must end with .myshopify.com: {domain!r}")
+        for topic in allowed_topics:
+            if len(topic) > 128 or not _TOPIC.fullmatch(topic):
+                raise ValueError(f"invalid Shopify webhook topic: {topic!r}")
         super().__init__(scope, construct_id)
 
         if signing_secret is None:
@@ -83,15 +89,19 @@ class ShopifyWebhookIngestion(Construct):
                 "IDEMPOTENCY_TABLE": self.idempotency.table.table_name,
                 "EVENT_BUS_NAME": self.events.event_bus.event_bus_name,
                 "PAYLOAD_BUCKET": self.payloads.bucket.bucket_name,
+                "DEDUPLICATE_PAYLOADS": str(deduplicate_payloads).lower(),
                 "ALLOWED_TOPICS": ",".join(allowed_topics),
                 "ALLOWED_SHOP_DOMAINS": ",".join(d.lower() for d in allowed_shop_domains),
             },
         )
         fn = self.receiver.function
         signing_secret.grant_read(fn)
-        self.idempotency.table.grant_read_write_data(fn)
+        self.idempotency.table.grant(fn, "dynamodb:GetItem", "dynamodb:PutItem",
+                                     "dynamodb:UpdateItem", "dynamodb:DeleteItem")
         self.events.event_bus.grant_put_events_to(fn)
-        self.payloads.bucket.grant_put(fn, "shopify/*")
+        fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["s3:PutObject"],
+            resources=[self.payloads.bucket.arn_for_objects("shopify/*")]))
 
         self.api = SecureHttpApi(
             self, "Api",
@@ -108,9 +118,10 @@ class ShopifyWebhookIngestion(Construct):
         acknowledge(self.payloads.bucket, "AwsSolutions-S1",
                     "Short-lived claim-check payloads written only by the receiver role; enable "
                     "CloudTrail S3 data events if object-level auditing is required.")
-        acknowledge(fn.role, "AwsSolutions-IAM5",
-                    "Wildcards come from CDK grant helpers: s3:Abort*/PutObject* actions on the "
-                    "shopify/* prefix of one bucket, and X-Ray which requires Resource *.")
+        bucket_id = Stack.of(self).get_logical_id(self.payloads.bucket.node.default_child)
+        acknowledge(fn.role, f"AwsSolutions-IAM5[Resource::<{bucket_id}.Arn>/shopify/*]",
+                    "Receiver can PutObject only within the shopify/* prefix of its "
+                    "payload bucket.")
         self.alarms = [*self.receiver.alarms, *self.api.alarms, *self.events.alarms]
         CfnOutput(self, "WebhookUrl", value=f"{self.api.url}webhooks/shopify",
                   description="Register this URL as the Shopify webhook endpoint")

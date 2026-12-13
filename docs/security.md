@@ -1,70 +1,86 @@
 # Security model
 
-This document describes what the toolkit does to reduce risk and what remains your
-responsibility. The toolkit has **not** had an external security audit.
+This alpha toolkit has been reviewed independently with code inspection, synthetic failure tests,
+synthesis and static checks. It has **not** been certified by a human security assessor or validated
+in a deployed AWS account. See [audit scope and findings](audit-2026-12-13.md).
 
-## Defaults
-
-| Area | Default |
+| Area | Defaults and limits |
 | --- | --- |
-| Encryption at rest | S3 SSE-S3 (or KMS), DynamoDB AWS-managed key (or CMK), SQS SSE-SQS, SNS KMS CMK with rotation, Secrets Manager KMS |
-| Encryption in transit | S3, SQS and SNS resource policies deny non-TLS requests; S3 requires TLS 1.2+ |
-| Least privilege | Lambda roles have no AWS managed policies; data access uses CDK grants scoped to specific resources (and S3 prefixes) |
-| Public exposure | S3 Block Public Access; Fargate tasks without public IPs or ingress; API routes IAM-authenticated unless a reason is given |
-| Secrets | Secrets Manager only; values never in templates, environment variables or logs; Shopify secret cached in memory for 5 minutes |
-| Deployment identity | GitHub OIDC (no long-lived keys); exact repository/branch/environment subject match |
-| Data retention | Stateful resources retained by default; `ProductionSafetyAspect` blocks deletable data in production |
-| Abuse and cost | API throttling, Lambda reserved concurrency (Shopify receiver), budgets |
-| Logging | JSON logs with retention; API access logs; VPC flow logs; payloads are not logged |
+| At rest | S3 SSE-S3 (optional CMK), DynamoDB AWS-managed key (optional CMK), SQS SSE-SQS, SNS rotating CMK, Secrets Manager encryption |
+| In transit | S3/SQS/SNS deny non-TLS; S3 requires TLS 1.2+ |
+| IAM | `MonitoredFunction` roles use scoped inline data permissions. X-Ray/VPC control-plane actions need resource wildcards. Bootstrap deploy identities can be highly privileged. |
+| Public exposure | Private buckets; Fargate has no public IP or ingress. APIs use IAM except explicitly documented HMAC routes. IAM permissions must implement your tenant/route access boundaries. |
+| Secrets | Secret values are fetched from Secrets Manager and cached for five minutes; generated values are placeholders. Callers remain responsible for avoiding secrets in arbitrary construct environment inputs. |
+| Retention | Orders, outbox, buckets, queues, buses and archives default to retain on deletion/replacement. Logs and the idempotency table have documented destroy defaults. TTL/lifecycle/queue/archive expiration still apply. |
+| Events | Durable order outbox removes mutation/publication dual writes. Delivery remains at least once, can be reordered and depends on operators responding before downstream retention expires. |
+| Cost and abuse | API throttling, Shopify reserved concurrency, optional alerting and budgets. Budgets do not stop spending. |
+| Personal data | Free text, metadata, Shopify bodies and archives can contain PII. There is no PII detector or redaction layer. |
 
-## Webhook authentication threat model (Shopify)
+## Shopify trust boundary
 
-| Threat | Mitigation |
+Only the body is signed. Header-based shop/topic allowlists and delivery-ID deduplication are not
+cryptographic authorization or comprehensive replay protection. The optional payload-hash mode
+can suppress both changed-ID replays and legitimate identical deliveries; it is not enabled by
+default. See [webhook guide](shopify-webhooks.md). Authenticate business identity using signed
+content or authoritative state before acting, and separate receiver secrets across trust domains.
+
+There is no durable webhook inbox. Cloud/API latency can exceed Shopify's deadline and retries
+are finite. Use reconciliation for missed notifications. Secret caching/rotation, claim-check
+retention and downstream idempotency require operational configuration.
+
+## IAM and AWS service policies
+
+CloudWatch/Budgets SNS and KMS grants are constrained to the account. EventBridge SNS targets use
+a dedicated role whose trust is restricted to the owning account and rules on this bus. The role
+has publish access to its target topic and data-key/decrypt access to that topic's key. This avoids
+unsupported source-account/source-ARN conditions on EventBridge-to-SNS KMS service grants.
+
+Lambda EventBridge targets have two failure boundaries: delivery to Lambda, and execution after
+Lambda accepts an asynchronous invocation. The helper configures an asynchronous failure
+destination when the unqualified function has none. Existing/qualified/imported function async
+configuration requires separate review. Configuring a destination affects every async source of
+that function; share functions only with deliberate failure-handling semantics.
+
+The GitHub deploy role matches exact OIDC subjects and limits assumption to the qualifier's four
+standard bootstrap role types in the account. Default CDK bootstrap permissions may include
+administrative deployment rights. Branch/environment subjects are OR alternatives; set `branches=[]` to require environment-only access. Protect branches, environments, tag creation and workflow changes.
+
+## cdk-nag exception review
+
+The original release documented eight categories. Each was reviewed against source and synthesized
+policies. Shopify's broad role-wide exception was narrowed, and one action-specific exception was
+added for the dedicated SNS publishing role. These exceptions are not a security certification.
+
+| Rule / scope | Review and remaining responsibility |
 | --- | --- |
-| Forged webhook | HMAC-SHA256 over raw bytes with the app secret; constant-time comparison |
-| Replay of a captured webhook | De-duplication by `X-Shopify-Webhook-Id` within the idempotency TTL (7 days) |
-| Another shop that installed the app | Optional `allowed_shop_domains` allowlist |
-| Unexpected topics | Optional `allowed_topics` allowlist (unknown topics acknowledged and dropped) |
-| Oversized bodies | 1 MiB limit (API Gateway HTTP API's payload limit is 10 MB) |
-| Flood of unsigned requests | Stage throttling and reserved concurrency; add AWS WAF for public production use |
-| Secret leakage via timing/logs | Constant-time compare across all secrets; no secrets or payloads logged |
+| `AwsSolutions-L1`, default `MonitoredFunction` only | Python 3.13 is a supported, tested runtime; the rule requests the newest runtime. Track runtime support and updates. |
+| `AwsSolutions-IAM5[Resource::*]`, monitored role | X-Ray/ENI control-plane APIs need wildcard resources. VPC ENI access is broader than data grants; callers must review future role extensions. |
+| `AwsSolutions-SQS3`, EventBridge target DLQ | A DLQ does not need another DLQ. Its finite 14-day retention still needs operational response. |
+| `AwsSolutions-SMG4`, managed third-party secret | Provider-issued secrets are rotated externally. The toolkit neither rotates nor verifies provider values. |
+| `AwsSolutions-APIG4`, explicit anonymous routes | Shopify uses body HMAC. The required explanation does not itself enforce authentication in arbitrary custom handlers. |
+| `AwsSolutions-S1`, Shopify payload bucket | Accepted audit-logging tradeoff for temporary payloads; storage may contain PII. Enable data events/access logging when required. |
+| Shopify role `AwsSolutions-IAM5[Resource::<bucket>.Arn/shopify/*]` | Now only `s3:PutObject` on that prefix; broad `PutObject*`/`Abort*` and role-wide suppression removed. |
+| `AwsSolutions-IAM5`, GitHub bootstrap-assumption role | Four named bootstrap role patterns in this account; regional suffix remains wildcard. Treat resulting deployment access as privileged. |
+| `AwsSolutions-IAM5[Action::kms:GenerateDataKey*]`, SNS target publisher only (new) | CDK `grant_publish` supplies data-key actions on the one topic key, with no resource wildcard. Publisher trust is account/bus-bound. |
 
-Note: replay protection is bounded by the idempotency TTL. Shopify does not sign a timestamp,
-so an older captured request could be replayed after the record expires. Consumers should
-treat events idempotently (e.g. by Shopify resource ID and `updated_at`).
+Examples separately acknowledge synthetic demo bucket logging/prefix grants and a non-secret ECS
+queue URL. Their exceptions were also inspected. The examples exercise only their configurations;
+custom combinations still need review. The negative nag test confirms the validator actually fails
+on an insecure fixture.
 
-## cdk-nag
+## Scans and operational responsibilities
 
-CI runs the cdk-nag **AWS Solutions** pack against every example. Synthesis fails on any
-unacknowledged finding. The toolkit acknowledges these findings in code, each scoped to a
-specific construct:
+CI runs Ruff, Bandit, pip-audit, detect-secrets, tests and cdk-nag. Actions are pinned to commit SHAs;
+`requirements-dev.lock` pins the tested Python graph. The lock is not hash-verified or a complete
+cross-platform build lock. pip-audit does not inspect embedded Node bundles, images, all possible
+allowed dependency versions, or your deployed SDK/runtime. Build dependencies remain bounded by
+packaging configuration rather than vendored artifacts. No scanner proves the absence of secrets.
 
-| Rule | Where | Reason |
-| --- | --- | --- |
-| AwsSolutions-L1 | `MonitoredFunction` (default runtime only) | Runtime is pinned to Python 3.13, which the runtime code is tested on; pass `runtime=` to choose a newer one. |
-| AwsSolutions-IAM5 `Resource::*` | `MonitoredFunction` role | X-Ray `PutTraceSegments`/`PutTelemetryRecords` and VPC ENI actions only support `*`. |
-| AwsSolutions-SQS3 | `EventBusWithArchive` target DLQ | The queue is itself a dead-letter queue. |
-| AwsSolutions-SMG4 | `ManagedSecret` | Intended for third-party credentials rotated by the provider. |
-| AwsSolutions-APIG4 | Routes with `authorization="none"` | Requires an explicit `unauthenticated_reason` (e.g. Shopify HMAC). |
-| AwsSolutions-S1 | Shopify large-payload bucket | Short-lived claim-check objects; enable CloudTrail data events if object-level audit is needed. |
-| AwsSolutions-IAM5 | Shopify receiver role | CDK grant helpers produce `s3:PutObject*`/`s3:Abort*` on one bucket prefix. |
-| AwsSolutions-IAM5 | `GitHubOidcDeployRole` | Can only assume `cdk-<qualifier>-*` bootstrap roles. |
+Configure alarm subscriptions and respond to DLQ/outbox backlog. Test policies and notifications
+in a synthetic sandbox before production use. HTTP APIs cannot attach WAF directly; consider a
+separately designed CloudFront/WAF front door. Review image digests, egress, secret rotation,
+tenant authorization and retained-resource costs for your workload.
 
-Examples add their own acknowledgements (demo bucket access logs, non-secret ECS environment
-variable), visible in the example source.
-
-## Scans run in CI
-
-- `ruff` (including flake8-bandit `S` rules), `bandit` on `src/` and `examples/`
-- `pip-audit` on installed dependencies
-- `detect-secrets` against a reviewed baseline (`.secrets.baseline`, which contains only
-  synthetic test placeholders)
-- cdk-nag AWS Solutions checks via the test suite
-
-## Your responsibilities
-
-- Review `cdk diff` before every deployment and keep `aws-cdk-lib` updated.
-- Restrict who can read logs, EventBridge archives and S3 payloads that may hold personal data.
-- Configure alarm subscriptions; alarms without subscribers notify nobody.
-- Consider AWS WAF, AWS Shield and API custom domains for public production endpoints.
-- Report vulnerabilities privately as described in [SECURITY.md](../SECURITY.md).
+CDK also generates a VPC default-security-group custom-resource Lambda. Its provider role uses
+AWSLambdaBasicExecutionRole for logs and explicit security-group edit permissions scoped to the
+VPC default group. It is separate from toolkit handler roles and appears in the policy inventory.

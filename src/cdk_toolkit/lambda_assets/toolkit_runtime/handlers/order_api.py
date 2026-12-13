@@ -14,10 +14,10 @@ import json
 import logging
 import os
 import time
+import uuid
 from typing import Any
 
-from .. import http, orders
-from ..events import EventPublisher
+from .. import http, orders, outbox
 from ..retry import call_with_retry
 
 logger = logging.getLogger()
@@ -36,9 +36,7 @@ def _client(name: str) -> Any:
 
 
 def _is_conditional_failure(exc: BaseException) -> bool:
-    response = getattr(exc, "response", None)
-    return isinstance(response, dict) and response.get("Error", {}).get(
-        "Code") == "ConditionalCheckFailedException"
+    return outbox.conditional_failure(exc)
 
 
 def create_order(event: dict) -> dict:
@@ -60,7 +58,7 @@ def create_order(event: dict) -> dict:
 def _key(event: dict) -> dict | None:
     location_id = http.path_parameter(event, "location_id") or ""
     order_id = http.path_parameter(event, "order_id") or ""
-    if not orders._ID.match(location_id) or not orders._ID.match(order_id):
+    if not orders._ID.fullmatch(location_id) or not orders._ID.fullmatch(order_id):
         return None
     return {"pk": {"S": f"{location_id}#{order_id}"}}
 
@@ -77,6 +75,7 @@ def get_order(event: dict) -> dict:
         "order": json.loads(item["order"]["S"]),
         "status": item["status"]["S"],
         "updated_at": int(item["updated_at"]["N"]),
+        "version": int(item.get("version", {"N": "0"})["N"]),
     })
 
 
@@ -100,26 +99,29 @@ def update_status(event: dict) -> dict:
     except orders.InvalidTransitionError as exc:
         return http.json_response(409, {"message": str(exc), "status": current})
     now = int(time.time())
+    location_id, order_id = key["pk"]["S"].split("#", 1)
+    version = int(item.get("version", {"N": "0"})["N"]) + 1
+    pending = outbox.event_item("order.status_changed", {
+        "order_id": order_id, "location_id": location_id,
+        "previous_status": current, "status": target.value, "changed_at": now,
+        "version": version})
+    token = uuid.uuid4().hex
     try:
-        # Optimistic concurrency: only apply if nobody changed the status meanwhile.
-        _client("dynamodb").update_item(
-            TableName=table, Key=key,
-            UpdateExpression="SET #status = :target, updated_at = :now",
-            ConditionExpression="#status = :current",
-            ExpressionAttributeNames={"#status": "status"},
-            ExpressionAttributeValues={":target": {"S": target.value},
-                                       ":current": {"S": current}, ":now": {"N": str(now)}},
-        )
+        call_with_retry(lambda: _client("dynamodb").transact_write_items(
+            ClientRequestToken=token,
+            TransactItems=[{"Update": {
+                "TableName": table, "Key": key,
+                "UpdateExpression": "SET #status = :target, updated_at = :now, version = :version",
+                "ConditionExpression": "#status = :current",
+                "ExpressionAttributeNames": {"#status": "status"},
+                "ExpressionAttributeValues": {":target": {"S": target.value},
+                    ":current": {"S": current}, ":now": {"N": str(now)},
+                    ":version": {"N": str(version)}},
+            }}, outbox.put_action(pending)]))
     except Exception as exc:
         if _is_conditional_failure(exc):
             return http.json_response(409, {"message": "status changed concurrently"})
         raise
-    location_id, order_id = key["pk"]["S"].split("#", 1)
-    publisher = EventPublisher(os.environ["EVENT_BUS_NAME"], EVENT_SOURCE,
-                               client=_client("events"))
-    call_with_retry(lambda: publisher.publish("order.status_changed", {
-        "order_id": order_id, "location_id": location_id,
-        "previous_status": current, "status": target.value, "changed_at": now}))
     return http.json_response(200, {"order_id": order_id, "status": target.value})
 
 

@@ -5,7 +5,7 @@ Priorities are driven by real user issues. Items are planned, not promised.
 ## Next (0.3)
 - Sandbox deployment validation of all examples, with documented results.
 - Kitchen display query: GSI on location and status, plus `GET /locations/{id}/orders?status=`.
-- Optional AWS WAF web ACL for `SecureHttpApi` (public endpoints).
+- CloudFront + WAF front-door design for public HTTP APIs (no direct WAF association).
 - Custom domain and TLS certificate support for HTTP APIs.
 - CloudWatch dashboard construct summarising pattern alarms.
 

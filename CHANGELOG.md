@@ -4,6 +4,38 @@ All notable changes are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/) (0.x: minor versions may contain breaking changes).
 
+## [0.2.1] - 2026-12-13
+
+### Fixed
+- Order creation/status mutations now atomically persist durable outbox records. A scheduled
+  dispatcher publishes them and deletes only successful entries; stable event IDs and versions
+  support idempotent consumers. Recovery preserves v0.2.0 pending creation events on redelivery.
+- EventBridge SNS publishing uses an account/bus-bound role instead of an incompatible KMS
+  service-principal condition. Lambda targets also receive an async execution failure destination.
+- Escaped JSON size is checked before inline webhook publication and order persistence; oversized
+  webhook entries use claim checks. Strict identifiers and nested order fields reject malformed data.
+- FIFO batches stop after a retryable failure. SQS visibility validation includes batching windows;
+  invalid batch settings, silent budget notifications and the smallest scaling threshold are fixed.
+- Production guardrails check replacement deletion, and queues/bus/archives are retained by default.
+- Package minimum CDK version now matches tested validation APIs (2.279+).
+
+### Security and release validation
+- Narrowed Shopify data grants and bootstrap-role assumption patterns; malformed non-ASCII HMAC
+  headers are rejected. Optional body-hash deduplication mitigates changed-ID replay, with its
+  legitimate-identical-delivery tradeoff documented. Unsigned metadata remains a trust limitation.
+- Pinned Actions and tested development dependencies; disabled persisted checkout credentials;
+  publishing validates version tags, source ancestry, tests, scans and clean wheel installation.
+- Removed unsupported exactly-once/PII/replay/WAF claims and local business labels from the current
+  handoff. Historical Git objects are unchanged; local application drafts are explicitly excluded.
+- Added independent failure/concurrency regressions and an audit report. No AWS deployment,
+  production change or application submission was performed.
+
+### Upgrade notes
+- Creation/status notifications are asynchronous, normally dispatched every minute. Add the outbox
+  resources and handler environment/grants together. Standalone runtimes require `OUTBOX_TABLE`.
+- Consumers must tolerate duplicates, delayed events and reordering. See the order guide for
+  legacy pending-record recovery, retention, operational limits and additional scan costs.
+
 ## [0.2.0] - 2026-12-13
 
 ### Added

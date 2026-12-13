@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-from aws_cdk import CfnOutput, RemovalPolicy
+from aws_cdk import CfnOutput, Duration, RemovalPolicy
 from aws_cdk import aws_apigatewayv2 as apigw
 from aws_cdk import aws_events as events
+from aws_cdk import aws_events_targets as targets
+from aws_cdk import aws_lambda_destinations as destinations
 from aws_cdk import aws_sns as sns
 from constructs import Construct
 
@@ -28,7 +30,7 @@ class RestaurantOrderPipeline(Construct):
     topic. Status changes follow an explicit state machine with optimistic concurrency and emit
     ``order.status_changed`` events.
 
-    No customer personal data is stored; clients pass an opaque ``customer_reference``.
+    Use opaque customer references; free text and metadata can still contain personal data.
     """
 
     def __init__(
@@ -53,12 +55,15 @@ class RestaurantOrderPipeline(Construct):
         self.orders = SecureTable(self, "Orders", partition_key="pk",
                                   time_to_live_attribute="expires_at",
                                   removal_policy=removal_policy)
+        self.outbox = SecureTable(self, "Outbox", partition_key="pk",
+                                  removal_policy=removal_policy)
         self.queue = ResilientQueue(self, "Intake", visibility_timeout_seconds=180,
                                     max_receive_count=5, alarm_topic=alarm_topic)
 
         common_env = {
             "ORDERS_TABLE": self.orders.table.table_name,
             "EVENT_BUS_NAME": self.events.event_bus.event_bus_name,
+            "OUTBOX_TABLE": self.outbox.table.table_name,
         }
         self.api_function = MonitoredFunction(
             self, "ApiHandler", code=runtime_code(), handler=API_HANDLER,
@@ -68,7 +73,7 @@ class RestaurantOrderPipeline(Construct):
         )
         self.processor = MonitoredFunction(
             self, "Processor", code=runtime_code(), handler=PROCESSOR_HANDLER,
-            description="Persists orders exactly once and publishes order events",
+            description="Atomically persists orders and durable outbox events",
             timeout_seconds=30, alarm_topic=alarm_topic,
             environment={**common_env, "ORDER_RETENTION_DAYS": str(order_retention_days)},
         )
@@ -77,11 +82,33 @@ class RestaurantOrderPipeline(Construct):
 
         api_fn = self.api_function.function
         self.queue.queue.grant_send_messages(api_fn)
-        self.orders.table.grant_read_write_data(api_fn)
-        self.events.event_bus.grant_put_events_to(api_fn)
+        self.orders.table.grant(api_fn, "dynamodb:GetItem", "dynamodb:UpdateItem")
+        self.outbox.table.grant(api_fn, "dynamodb:PutItem")
         proc_fn = self.processor.function
-        self.orders.table.grant_read_write_data(proc_fn)
+        self.orders.table.grant(proc_fn, "dynamodb:PutItem", "dynamodb:GetItem",
+                                "dynamodb:UpdateItem")
+        self.outbox.table.grant(proc_fn, "dynamodb:PutItem")
         self.events.event_bus.grant_put_events_to(proc_fn)
+
+        self.outbox_dispatcher = MonitoredFunction(
+            self, "OutboxDispatcher", code=runtime_code(),
+            handler="toolkit_runtime.handlers.order_outbox.handler",
+            timeout_seconds=60, alarm_topic=alarm_topic,
+            environment=common_env,
+        )
+        dispatcher = self.outbox_dispatcher.function
+        self.outbox.table.grant(dispatcher, "dynamodb:Scan", "dynamodb:DeleteItem")
+        self.events.event_bus.grant_put_events_to(dispatcher)
+        dispatcher.configure_async_invoke(
+            retry_attempts=2, max_event_age=Duration.hours(1),
+            on_failure=destinations.SqsDestination(self.events.dead_letter_queue))
+        self.outbox_schedule = events.Rule(
+            self, "OutboxSchedule", schedule=events.Schedule.rate(Duration.minutes(1)))
+        self.outbox_schedule.add_target(targets.LambdaFunction(
+            dispatcher, dead_letter_queue=self.events.dead_letter_queue,
+            retry_attempts=2, max_event_age=Duration.hours(1)))
+        # TransactWriteItems is authorized by the underlying PutItem/UpdateItem grants;
+        # no separate dynamodb:TransactWriteItems IAM action exists.
 
         self.api = SecureHttpApi(self, "Api", throttling_rate_limit=throttling_rate_limit,
                                  throttling_burst_limit=throttling_burst_limit,
@@ -110,7 +137,8 @@ class RestaurantOrderPipeline(Construct):
             }),
             description="Notify the kitchen about new orders",
         )
-        self.alarms = [*self.api_function.alarms, *self.processor.alarms, *self.queue.alarms,
+        self.alarms = [*self.outbox_dispatcher.alarms, *self.api_function.alarms,
+                       *self.processor.alarms, *self.queue.alarms,
                        *self.api.alarms, *self.events.alarms]
         CfnOutput(self, "OrderApiUrl", value=self.api.url,
                   description="IAM (SigV4) authenticated order API")

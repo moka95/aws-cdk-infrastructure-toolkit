@@ -162,8 +162,7 @@ def test_notification_topic_allows_aws_service_publishers(stack):
             Match.object_like({"Effect": "Deny",
                                "Condition": {"Bool": {"aws:SecureTransport": "false"}}}),
             Match.object_like({"Action": "sns:Publish", "Principal": {"Service": [
-                "cloudwatch.amazonaws.com", "events.amazonaws.com",
-                "budgets.amazonaws.com"]}}),
+                "cloudwatch.amazonaws.com", "budgets.amazonaws.com"]}}),
         ])}})
 
 
@@ -402,3 +401,95 @@ def test_cost_budget(stack):
 def test_cost_budget_rejects_invalid_input(stack, kwargs):
     with pytest.raises(ValueError):
         CostBudget(stack, "Budget", **kwargs)
+
+
+def test_eventbridge_sns_key_grant_has_no_unsupported_source_conditions(stack):
+    topic = NotificationTopic(stack, "Alerts")
+    bus = EventBusWithArchive(stack, "Events")
+    from aws_cdk import aws_events as events
+
+    bus.route_to_topic("Notify", events.EventPattern(source=["test"]), topic.topic)
+    template = Template.from_stack(stack).to_json()
+    statements = [st for resource in template["Resources"].values()
+                  if resource["Type"] == "AWS::KMS::Key"
+                  for st in resource["Properties"]["KeyPolicy"]["Statement"]
+                  if st.get("Principal", {}).get("Service") == "events.amazonaws.com"]
+    assert statements == []  # No broadly trusted EventBridge service principal on the key.
+    roles = [r for r in template["Resources"].values() if r["Type"] == "AWS::IAM::Role"]
+    publisher = next(r for r in roles if r["Properties"]["AssumeRolePolicyDocument"]["Statement"][0]
+                     .get("Principal", {}).get("Service") == "events.amazonaws.com")
+    trust = publisher["Properties"]["AssumeRolePolicyDocument"]["Statement"][0]
+    assert "aws:SourceArn" in trust["Condition"]["ArnLike"]
+    assert "aws:SourceAccount" in trust["Condition"]["StringEquals"]
+    rules = [r for r in template["Resources"].values() if r["Type"] == "AWS::Events::Rule"]
+    assert all(t.get("RoleArn") for r in rules for t in r["Properties"]["Targets"])
+    topic_statements = [st for r in template["Resources"].values()
+                        if r["Type"] == "AWS::SNS::TopicPolicy"
+                        for st in r["Properties"]["PolicyDocument"]["Statement"]]
+    assert not any(isinstance(st.get("Principal"), dict) and
+                   st["Principal"].get("Service") == "events.amazonaws.com"
+                   for st in topic_statements)
+
+
+def test_eventbridge_lambda_target_has_async_failure_destination(stack):
+    from aws_cdk import aws_events as events
+
+    bus = EventBusWithArchive(stack, "Events")
+    consumer = fn(stack)
+    bus.route_to_function("One", events.EventPattern(source=["one"]), consumer)
+    bus.route_to_function("Two", events.EventPattern(source=["two"]), consumer)
+    template = Template.from_stack(stack)
+    template.resource_count_is("AWS::Lambda::EventInvokeConfig", 1)
+    template.has_resource_properties("AWS::Lambda::EventInvokeConfig", {
+        "MaximumRetryAttempts": 2,
+        "DestinationConfig": {"OnFailure": {"Destination": Match.any_value()}}})
+
+
+def test_queue_visibility_validation_includes_batching_window(stack):
+    queue = ResilientQueue(stack, "Jobs", visibility_timeout_seconds=180)
+    with pytest.raises(ValueError, match="visibility"):
+        queue.add_consumer(fn(stack), max_batching_window_seconds=1)
+
+
+@pytest.mark.parametrize("fifo,batch,window", [(False, 11, 0), (True, 10, 1), (False, 10, -1)])
+def test_invalid_queue_batch_settings_are_rejected(stack, fifo, batch, window):
+    queue = ResilientQueue(stack, "Jobs", fifo=fifo, visibility_timeout_seconds=1000)
+    with pytest.raises(ValueError):
+        queue.add_consumer(fn(stack), batch_size=batch, max_batching_window_seconds=window)
+
+
+@pytest.mark.parametrize("kwargs", [{"forecast_threshold_percent": 0},
+                                    {"actual_thresholds_percent": [],
+                                     "forecast_threshold_percent": None}])
+def test_budget_rejects_silent_notification_configuration(stack, kwargs):
+    with pytest.raises(ValueError):
+        CostBudget(stack, "Budget", monthly_limit_usd=25, email_addresses=["ops@example.com"],
+                   **kwargs)
+
+
+def test_queue_and_event_archive_data_are_retained_by_default(stack):
+    ResilientQueue(stack, "Queue")
+    EventBusWithArchive(stack, "Events")
+    template = Template.from_stack(stack)
+    for kind in ("AWS::SQS::Queue", "AWS::Events::Archive", "AWS::Events::EventBus"):
+        resources = template.find_resources(kind)
+        assert resources
+        assert all(r["DeletionPolicy"] == r["UpdateReplacePolicy"] == "Retain"
+                   for r in resources.values())
+
+
+def test_queue_retention_can_be_explicitly_disabled(stack):
+    ResilientQueue(stack, "Queue", removal_policy=RemovalPolicy.DESTROY)
+    resources = Template.from_stack(stack).find_resources("AWS::SQS::Queue")
+    assert all(r["DeletionPolicy"] == "Delete" for r in resources.values())
+
+
+def test_fargate_queue_scaling_accepts_minimum_backlog_threshold(stack):
+    network = SecureVpc(stack, "Network")
+    queue = ResilientQueue(stack, "Jobs")
+    worker = FargateWorkerService(stack, "Worker", vpc=network.vpc,
+                                 image=ecs.ContainerImage.from_registry("example/worker"))
+    worker.scale_on_queue(queue.queue, messages_per_task=1)
+    template = Template.from_stack(stack)
+    template.has_resource_properties("AWS::ApplicationAutoScaling::ScalingPolicy", {
+        "PolicyType": "StepScaling"})

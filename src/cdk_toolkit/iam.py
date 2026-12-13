@@ -38,14 +38,14 @@ class GitHubOidcDeployRole(Construct):
         cdk_qualifier: str = "hnb659fds",
         max_session_hours: int = 1,
     ) -> None:
-        if not _REPO.match(repository):
+        if not _REPO.fullmatch(repository):
             raise ValueError("repository must look like 'owner/name' without wildcards")
         if not branches and not environments:
             raise ValueError("specify at least one branch or environment")
         for value in (*branches, *environments):
-            if not _REF_PART.match(value) or "*" in value:
+            if not _REF_PART.fullmatch(value) or "*" in value:
                 raise ValueError(f"invalid branch or environment name: {value!r}")
-        if not re.match(r"^[a-z0-9]{1,10}$", cdk_qualifier):
+        if not re.fullmatch(r"[a-z0-9]{1,10}", cdk_qualifier):
             raise ValueError("cdk_qualifier must be 1-10 lowercase alphanumeric characters")
         if not 1 <= max_session_hours <= 12:
             raise ValueError("max_session_hours must be between 1 and 12")
@@ -81,7 +81,9 @@ class GitHubOidcDeployRole(Construct):
         self.role.add_to_policy(iam.PolicyStatement(
             sid="AssumeCdkBootstrapRoles",
             actions=["sts:AssumeRole", "sts:TagSession"],
-            resources=[f"arn:{stack.partition}:iam::{stack.account}:role/cdk-{cdk_qualifier}-*"],
+            resources=[f"arn:{stack.partition}:iam::{stack.account}:role/"
+                       f"cdk-{cdk_qualifier}-{kind}-role-{stack.account}-*"
+                       for kind in ("deploy", "file-publishing", "image-publishing", "lookup")],
         ))
         acknowledge(self.role, "AwsSolutions-IAM5",
                     "May only assume the CDK bootstrap roles for this qualifier "

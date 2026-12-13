@@ -13,26 +13,38 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.13"
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
       - run: python -m pip install --upgrade pip
-      - run: python -m pip install -e ".[dev]"
-      - name: Verify tag matches package version
-        run: |
-          version=$(python -c "import cdk_toolkit; print(cdk_toolkit.__version__)")
-          test "v${version}" = "${GITHUB_REF_NAME}" || { echo "tag ${GITHUB_REF_NAME} != v${version}"; exit 1; }
+      - run: python -m pip install -r requirements-dev.lock -e ".[dev]"
+      - name: Verify release provenance
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python scripts/verify_release.py
       - run: ruff check .
       - run: pytest --cov=cdk_toolkit
       - run: bandit -c pyproject.toml -r src examples
+      - run: pip-audit --skip-editable
+      - run: git ls-files -z | xargs -0 detect-secrets-hook --baseline .secrets.baseline
       - run: python -m build && twine check --strict dist/*
-      - run: cd dist && sha256sum * > SHA256SUMS
-      - uses: actions/upload-artifact@v7
+      - name: Verify wheel in clean environment
+        run: |
+          python -m venv /tmp/release-clean
+          /tmp/release-clean/bin/pip install dist/*.whl
+          cd /tmp
+          /tmp/release-clean/bin/python -I "$GITHUB_WORKSPACE/scripts/verify_wheel.py"
+      - run: cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dist
           path: dist/
@@ -40,14 +52,15 @@ jobs:
   github-release:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: dist
           path: dist/
-      - uses: softprops/action-gh-release@v3
+      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
         with:
           files: dist/*
           generate_release_notes: true

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-from aws_cdk import Duration
+from aws_cdk import ArnFormat, Duration, RemovalPolicy, Stack
 from aws_cdk import aws_cloudwatch as cloudwatch
 from aws_cdk import aws_cloudwatch_actions as cw_actions
 from aws_cdk import aws_events as events
 from aws_cdk import aws_events_targets as targets
+from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as lambda_
+from aws_cdk import aws_lambda_destinations as destinations
 from aws_cdk import aws_sns as sns
 from aws_cdk import aws_sqs as sqs
 from constructs import Construct
@@ -20,7 +22,7 @@ class EventBusWithArchive(Construct):
 
     Every target added through :meth:`route_to_function` or :meth:`route_to_queue` gets bounded
     retries, a maximum event age and a shared, encrypted dead-letter queue with an alarm, so
-    failed deliveries are never silently dropped.
+    failed deliveries can be investigated before the finite DLQ retention expires.
     """
 
     def __init__(
@@ -30,11 +32,13 @@ class EventBusWithArchive(Construct):
         *,
         event_bus_name: str | None = None,
         archive_retention_days: int = 30,
+        removal_policy: RemovalPolicy = RemovalPolicy.RETAIN,
         alarm_topic: sns.ITopic | None = None,
     ) -> None:
         require_range("archive_retention_days", archive_retention_days, 0, 3650)
         super().__init__(scope, construct_id)
         self.event_bus = events.EventBus(self, "Bus", event_bus_name=event_bus_name)
+        self.event_bus.apply_removal_policy(removal_policy)
         self.archive = None
         if archive_retention_days:
             self.archive = self.event_bus.archive(
@@ -43,9 +47,10 @@ class EventBusWithArchive(Construct):
                 event_pattern=events.EventPattern(account=[self.event_bus.stack.account]),
                 retention=Duration.days(archive_retention_days),
             )
+            self.archive.apply_removal_policy(removal_policy)
         self.dead_letter_queue = sqs.Queue(
             self, "TargetDeadLetterQueue", encryption=sqs.QueueEncryption.SQS_MANAGED,
-            enforce_ssl=True, retention_period=Duration.days(14),
+            enforce_ssl=True, retention_period=Duration.days(14), removal_policy=removal_policy,
         )
         acknowledge(self.dead_letter_queue, "AwsSolutions-SQS3",
                     "This queue is itself the dead-letter queue for EventBridge targets.")
@@ -80,6 +85,12 @@ class EventBusWithArchive(Construct):
         require_range("retry_attempts", retry_attempts, 0, 185)
         require_range("max_event_age_hours", max_event_age_hours, 1, 24)
         fn = function.function if isinstance(function, MonitoredFunction) else function
+        # EventBridge's DLQ handles delivery to Lambda; async handler errors need a separate
+        # Lambda destination. This configuration applies to every async source of the function.
+        if fn.node.try_find_child("EventInvokeConfig") is None:
+            fn.configure_async_invoke(
+                retry_attempts=2, max_event_age=Duration.hours(min(max_event_age_hours, 6)),
+                on_failure=destinations.SqsDestination(self.dead_letter_queue))
         rule = self._rule(rule_id, pattern, description)
         rule.add_target(targets.LambdaFunction(
             fn, dead_letter_queue=self.dead_letter_queue, retry_attempts=retry_attempts,
@@ -114,7 +125,24 @@ class EventBusWithArchive(Construct):
         description: str | None = None,
     ) -> events.Rule:
         rule = self._rule(rule_id, pattern, description)
-        rule.add_target(targets.SnsTopic(topic, message=message,
+        # Trust this account's rules on this bus. Referencing this specific rule ARN would
+        # create a CloudFormation cycle (rule -> target role -> rule).
+        publisher = iam.Role(
+            rule, "SnsPublisher", assumed_by=iam.ServicePrincipal(
+                "events.amazonaws.com", conditions={
+                    "ArnLike": {"aws:SourceArn": Stack.of(self).format_arn(
+                        service="events", resource="rule",
+                        resource_name=f"{self.event_bus.event_bus_name}/*",
+                        arn_format=ArnFormat.SLASH_RESOURCE_NAME)},
+                    "StringEquals": {"aws:SourceAccount": Stack.of(self).account},
+                }))
+        # Role-based publishing avoids unsupported SourceAccount conditions in the SNS
+        # KMS service-principal policy, and avoids an unrestricted EventBridge topic grant.
+        acknowledge(publisher, "AwsSolutions-IAM5[Action::kms:GenerateDataKey*]",
+                    "CDK SNS grant_publish grants data-key operations only on the target "
+                    "topic's encryption key; no resource wildcard is granted.")
+        rule.add_target(targets.SnsTopic(topic, message=message, role=publisher,
+                                         authorize_using_role=True,
                                          dead_letter_queue=self.dead_letter_queue,
                                          retry_attempts=8, max_event_age=Duration.hours(6)))
         return rule

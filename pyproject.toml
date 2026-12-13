@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cdk-infrastructure-toolkit"
-version = "0.2.0"
+version = "0.2.1"
 description = "Security-conscious, cost-aware AWS CDK (Python) constructs plus tested Lambda runtime code for Shopify webhooks, restaurant orders and idempotent event processing"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -24,7 +24,7 @@ classifiers = [
   "Topic :: System :: Systems Administration",
   "Typing :: Typed",
 ]
-dependencies = ["aws-cdk-lib>=2.200,<3", "constructs>=10,<11"]
+dependencies = ["aws-cdk-lib>=2.279,<3", "constructs>=10.5.1,<11"]
 
 [project.optional-dependencies]
 nag = ["cdk-nag>=3.1,<4"]

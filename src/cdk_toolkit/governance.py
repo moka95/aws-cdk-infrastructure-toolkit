@@ -28,6 +28,9 @@ STATEFUL_RESOURCE_TYPES = frozenset({
     "AWS::SecretsManager::Secret",
     "AWS::EFS::FileSystem",
     "AWS::Cognito::UserPool",
+    "AWS::SQS::Queue",
+    "AWS::Events::Archive",
+    "AWS::Events::EventBus",
 })
 
 HOURLY_COST_RESOURCE_TYPES = {
@@ -68,10 +71,11 @@ class ProductionSafetyAspect:
         if (
             isinstance(node, CfnResource)
             and node.cfn_resource_type in STATEFUL_RESOURCE_TYPES
-            and node.cfn_options.deletion_policy in (None, CfnDeletionPolicy.DELETE)
+            and (node.cfn_options.deletion_policy in (None, CfnDeletionPolicy.DELETE)
+                 or node.cfn_options.update_replace_policy in (None, CfnDeletionPolicy.DELETE))
         ):
             Annotations.of(node).add_error(
-                f"{node.cfn_resource_type} would be deleted with the stack. Use "
+                f"{node.cfn_resource_type} would be deleted with the stack or on replacement. Use "
                 "RemovalPolicy.RETAIN or SNAPSHOT for production data.")
 
 

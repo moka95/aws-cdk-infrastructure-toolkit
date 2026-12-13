@@ -308,6 +308,7 @@ def test_publish_failure_releases_claim_so_shopify_retry_succeeds(shopify_env, m
 @pytest.fixture
 def order_env(aws, monkeypatch):
     create_table("orders")
+    create_table("outbox")
     sqs = boto3.client("sqs")
     intake_url = sqs.create_queue(QueueName="intake")["QueueUrl"]
     capture_url = sqs.create_queue(QueueName="capture")["QueueUrl"]
@@ -318,11 +319,14 @@ def order_env(aws, monkeypatch):
     events.put_rule(Name="all", EventBusName="bus",
                     EventPattern=json.dumps({"source": ["toolkit.orders"]}))
     events.put_targets(Rule="all", EventBusName="bus", Targets=[{"Id": "q", "Arn": capture_arn}])
+    monkeypatch.setenv("OUTBOX_TABLE", "outbox")
     monkeypatch.setenv("ORDERS_TABLE", "orders")
     monkeypatch.setenv("EVENT_BUS_NAME", "bus")
     monkeypatch.setenv("ORDER_QUEUE_URL", intake_url)
     api = importlib.import_module(f"{HANDLERS}.order_api")
     processor = importlib.import_module(f"{HANDLERS}.order_processor")
+    dispatcher = importlib.import_module(f"{HANDLERS}.order_outbox")
+    dispatcher._clients.clear()
     api._clients.clear()
     processor._clients.clear()
 
@@ -333,6 +337,8 @@ def order_env(aws, monkeypatch):
         return messages
 
     def published():
+        # Explicitly simulate a scheduled outbox tick before collecting delivered events.
+        dispatcher.handler({})
         return [json.loads(m["Body"]) for m in drain(capture_url)]
 
     def intake_batch():
@@ -430,25 +436,27 @@ def test_processor_rejects_conflicting_duplicate(order_env):
     assert [e["detail-type"] for e in published()] == ["order.rejected"]
 
 
-def test_processor_republishes_if_previous_attempt_crashed_before_publishing(order_env,
-                                                                             monkeypatch):
+def test_outbox_retries_after_publish_failure(order_env, monkeypatch):
     _, processor, _, published = order_env
+    dispatcher = importlib.import_module(f"{HANDLERS}.order_outbox")
     batch = {"Records": [{"messageId": "m1", "body": json.dumps({"order": ORDER})}]}
+    assert processor.handler(batch) == {"batchItemFailures": []}
+    original = dispatcher._client
 
-    real_publisher = processor._publisher
+    class Offline:
+        def put_events(self, **kwargs):
+            raise ValueError("offline")
 
-    class Broken:
-        def publish(self, *args, **kwargs):
-            raise TimeoutError("network")
-
-    monkeypatch.setattr(processor, "_publisher", lambda: Broken())
-    monkeypatch.setattr(processor, "call_with_retry", lambda fn: fn())
-    assert processor.handler(batch) == {"batchItemFailures": [{"itemIdentifier": "m1"}]}
-    assert published() == []
-
-    monkeypatch.setattr(processor, "_publisher", real_publisher)
+    with monkeypatch.context() as patch:
+        patch.setattr(dispatcher, "_client", lambda name: Offline() if name == "events"
+                      else original(name))
+        with pytest.raises(RuntimeError, match="pending"):
+            dispatcher.handler({})
+    assert boto3.client("dynamodb").scan(TableName="outbox")["Count"] == 1
+    # Retrying the source does not create another durable event.
     assert processor.handler(batch) == {"batchItemFailures": []}
     assert [e["detail-type"] for e in published()] == ["order.received"]
+    assert boto3.client("dynamodb").scan(TableName="outbox")["Count"] == 0
 
 
 def test_processor_sets_ttl_when_retention_configured(order_env, monkeypatch):
@@ -458,4 +466,221 @@ def test_processor_sets_ttl_when_retention_configured(order_env, monkeypatch):
     item = boto3.client("dynamodb").get_item(TableName="orders",
                                              Key={"pk": {"S": "loc-downtown#ord-1001"}})["Item"]
     assert int(item["expires_at"]["N"]) > int(item["created_at"]["N"])
-    assert item["event_published"]["BOOL"] is True
+    assert item["version"]["N"] == "0"
+    assert boto3.client("dynamodb").scan(TableName="outbox")["Count"] == 1
+
+
+def test_optional_payload_dedup_resists_changed_unsigned_headers(shopify_env, monkeypatch):
+    module, received = shopify_env
+    monkeypatch.setenv("DEDUPLICATE_PAYLOADS", "true")
+    assert module.handler(webhook_event(ORDER_BODY))["statusCode"] == 200
+    response = module.handler(webhook_event(ORDER_BODY, webhook_id="changed-id",
+                                             topic="orders/paid"))
+    assert json.loads(response["body"])["status"] == "duplicate"
+    assert len(received()) == 1
+
+
+def test_unicode_payload_that_expands_when_serialized_uses_claim_check(shopify_env):
+    module, received = shopify_env
+    body = json.dumps({"text": "é" * 50000}, ensure_ascii=False).encode()
+    assert len(body) < module.INLINE_PAYLOAD_LIMIT
+    assert module.handler(webhook_event(body))["statusCode"] == 200
+    detail = received()[0]["detail"]
+    assert "payload_s3" in detail
+
+
+def test_failed_status_event_publish_does_not_lose_notification(order_env, monkeypatch):
+    api, processor, _, published = order_env
+    processor.handler({"Records": [{"messageId": "m1", "body": json.dumps({"order": ORDER})}]})
+    published()
+    real = api._client
+
+    class Offline:
+        def put_events(self, **kwargs):
+            raise ValueError("offline")
+
+    monkeypatch.setattr(api, "_client", lambda name: Offline() if name == "events" else real(name))
+    response = api.handler(api_event(
+        "POST /locations/{location_id}/orders/{order_id}/status", {"status": "ACCEPTED"},
+        location_id="loc-downtown", order_id="ord-1001"))
+    # Committing a status change must durably record its event without a network publish.
+    assert response["statusCode"] == 200
+
+
+def outbox_module():
+    return importlib.import_module(f"{HANDLERS}.order_outbox")
+
+
+def test_status_commit_and_event_are_atomic_when_outbox_write_fails(order_env):
+    api, processor, _, published = order_env
+    processor.handle_record({"body": json.dumps({"order": ORDER})})
+    published()
+    ddb = boto3.client("dynamodb")
+    ddb.delete_table(TableName="outbox")
+    response = api.handler(api_event(
+        "POST /locations/{location_id}/orders/{order_id}/status", {"status": "ACCEPTED"},
+        location_id="loc-downtown", order_id="ord-1001"))
+    assert response["statusCode"] == 500
+    item = ddb.get_item(TableName="orders", Key={"pk": {"S": "loc-downtown#ord-1001"}})["Item"]
+    assert item["status"]["S"] == "RECEIVED"
+    assert item["version"]["N"] == "0"
+
+
+def test_order_insert_and_event_are_atomic_when_outbox_write_fails(order_env):
+    _, processor, _, _ = order_env
+    ddb = boto3.client("dynamodb")
+    ddb.delete_table(TableName="outbox")
+    batch = {"Records": [{"messageId": "m", "body": json.dumps({"order": ORDER})}]}
+    assert processor.handler(batch) == {"batchItemFailures": [{"itemIdentifier": "m"}]}
+    assert ddb.scan(TableName="orders")["Count"] == 0
+
+
+def test_status_race_has_one_commit_and_no_event_for_loser(order_env, monkeypatch):
+    api, processor, _, published = order_env
+    processor.handle_record({"body": json.dumps({"order": ORDER})})
+    published()
+    ddb = boto3.client("dynamodb")
+    real = api._client
+
+    class RacingClient:
+        def get_item(self, **kwargs):
+            return ddb.get_item(**kwargs)
+
+        def transact_write_items(self, **kwargs):
+            # Another request commits between our read and conditional transaction.
+            ddb.update_item(TableName="orders", Key={"pk": {"S": "loc-downtown#ord-1001"}},
+                            UpdateExpression="SET #s = :s",
+                            ExpressionAttributeNames={"#s": "status"},
+                            ExpressionAttributeValues={":s": {"S": "CANCELLED"}})
+            return ddb.transact_write_items(**kwargs)
+
+    monkeypatch.setattr(api, "_client", lambda name: RacingClient() if name == "dynamodb"
+                        else real(name))
+    response = api.handler(api_event(
+        "POST /locations/{location_id}/orders/{order_id}/status", {"status": "ACCEPTED"},
+        location_id="loc-downtown", order_id="ord-1001"))
+    assert response["statusCode"] == 409
+    assert ddb.scan(TableName="outbox")["Count"] == 0
+
+
+def test_outbox_retry_after_publish_before_delete_keeps_event_identity(order_env, monkeypatch):
+    _, processor, _, published = order_env
+    processor.handle_record({"body": json.dumps({"order": ORDER})})
+    dispatcher = outbox_module()
+    ddb = boto3.client("dynamodb")
+    real = dispatcher._client
+
+    class CannotDelete:
+        def scan(self, **kwargs):
+            return ddb.scan(**kwargs)
+
+        def delete_item(self, **kwargs):
+            raise ValueError("delete unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dispatcher, "_client", lambda name: CannotDelete() if name == "dynamodb"
+                      else real(name))
+        with pytest.raises(RuntimeError, match="pending"):
+            dispatcher.handler({})
+    assert ddb.scan(TableName="outbox")["Count"] == 1
+    delivered = published()
+    assert len(delivered) == 2
+    assert delivered[0]["detail"]["event_id"] == delivered[1]["detail"]["event_id"]
+    assert ddb.scan(TableName="outbox")["Count"] == 0
+
+
+def test_outbox_pages_through_more_than_one_scan_page(order_env):
+    _, processor, _, published = order_env
+    for i in range(26):
+        processor.handle_record({"body": json.dumps({"order": {**ORDER, "order_id": f"o-{i}"}})})
+    assert outbox_module().handler({})["published"] == 26
+    assert boto3.client("dynamodb").scan(TableName="outbox")["Count"] == 0
+    assert len(published()) == 10  # SQS ReceiveMessage returns at most 10 per call.
+
+
+def test_outbox_yields_at_deadline_without_deleting_unpublished_data(order_env):
+    _, processor, _, published = order_env
+    processor.handle_record({"body": json.dumps({"order": ORDER})})
+
+    class NearDeadline:
+        def get_remaining_time_in_millis(self):
+            return 4000
+
+    assert outbox_module().handler({}, NearDeadline()) == {"published": 0, "pending": True}
+    assert boto3.client("dynamodb").scan(TableName="outbox")["Count"] == 1
+    assert len(published()) == 1
+
+
+def test_legacy_pending_received_event_is_recovered_once(order_env):
+    _, processor, _, published = order_env
+    processor.handle_record({"body": json.dumps({"order": ORDER})})
+    published()
+    ddb = boto3.client("dynamodb")
+    ddb.update_item(TableName="orders", Key={"pk": {"S": "loc-downtown#ord-1001"}},
+                    UpdateExpression="SET event_published = :false",
+                    ExpressionAttributeValues={":false": {"BOOL": False}})
+    record = {"body": json.dumps({"order": ORDER})}
+    processor.handle_record(record)
+    processor.handle_record(record)
+    assert ddb.scan(TableName="outbox")["Count"] == 1
+    assert len(published()) == 1
+
+
+def test_concurrent_order_deliveries_create_one_order_and_one_outbox_event(order_env):
+    _, processor, _, _ = order_env
+    processor._clients["dynamodb"] = _AtomicClient(boto3.client("dynamodb"))
+    barrier = threading.Barrier(4)
+    results = []
+
+    def worker():
+        barrier.wait()
+        results.append(processor.handler({"Records": [
+            {"messageId": "same", "body": json.dumps({"order": ORDER})}]}))
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert results == [{"batchItemFailures": []}] * 4
+    assert boto3.client("dynamodb").scan(TableName="orders")["Count"] == 1
+    assert boto3.client("dynamodb").scan(TableName="outbox")["Count"] == 1
+
+
+def test_default_delivery_dedup_preserves_identical_bodies_with_distinct_ids(shopify_env):
+    module, received = shopify_env
+    assert module.handler(webhook_event(ORDER_BODY))["statusCode"] == 200
+    response = module.handler(webhook_event(ORDER_BODY, webhook_id="second-delivery"))
+    assert json.loads(response["body"])["status"] == "accepted"
+    assert len(received()) == 2
+
+
+def test_crash_after_side_effect_demonstrates_run_once_is_not_exactly_once(store, clock):
+    effects = []
+    claim = store.claim("effect")
+    effects.append("done")  # Process dies before it can call complete(claim).
+    clock[0] += 61
+    assert store.run_once("effect", lambda: effects.append("done")) == (None, False)
+    assert len(effects) == 2
+    with pytest.raises(idempotency.IdempotencyLeaseLostError):
+        store.complete(claim)
+
+
+def test_deletion_between_duplicate_condition_and_read_retries_intake(order_env, monkeypatch):
+    from botocore.exceptions import ClientError
+
+    _, processor, _, _ = order_env
+
+    class DisappearingOrder:
+        def transact_write_items(self, **kwargs):
+            raise ClientError({"Error": {"Code": "TransactionCanceledException"},
+                               "CancellationReasons": [{"Code": "ConditionalCheckFailed"},
+                                                       {"Code": "None"}]}, "TransactWriteItems")
+
+        def get_item(self, **kwargs):
+            return {}
+
+    monkeypatch.setattr(processor, "_client", lambda name: DisappearingOrder())
+    result = processor.handler({"Records": [{"messageId": "race",
+                                              "body": json.dumps({"order": ORDER})}]})
+    assert result == {"batchItemFailures": [{"itemIdentifier": "race"}]}

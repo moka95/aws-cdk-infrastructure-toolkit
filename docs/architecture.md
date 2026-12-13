@@ -41,7 +41,7 @@ sequenceDiagram
   alt invalid signature / headers / shop
     L-->>S: 401 / 400 / 403 (nothing published)
   end
-  L->>D: conditional claim on shop#topic#webhook-id
+  L->>D: conditional claim (delivery key, or optional body hash)
   alt already completed
     L-->>S: 200 duplicate
   else in progress elsewhere
@@ -70,11 +70,14 @@ flowchart LR
   AF --> Q[(SQS intake)]
   Q -->|batch, partial failures| PF[Processor Lambda]
   Q -. after 5 receives .-> DLQ[(DLQ + alarm)]
-  PF -->|conditional put| T[(DynamoDB orders)]
-  PF -->|order.received / order.rejected| EB{{EventBridge bus}}
+  PF -->|transaction| T[(DynamoDB orders)]
+  PF -->|same transaction| O[(Durable outbox)]
+  O --> D[Dispatcher every minute]
+  D -->|publish then delete outbox record| EB{{EventBridge bus}}
+  PF -->|order.rejected| EB
   EB -->|rule| K[SNS kitchen topic]
   AF -->|status change<br/>optimistic concurrency| T
-  AF -->|order.status_changed| EB
+  AF -->|same transaction: status event| O
 ```
 
 Order status state machine:
@@ -95,18 +98,14 @@ stateDiagram-v2
   REJECTED --> [*]
 ```
 
-### Exactly-once persistence, at-least-once events
+### Conditional persistence and durable pending events
 
-The processor writes the order with `attribute_not_exists(pk)` and an `event_published=false`
-flag, publishes `order.received`, then sets the flag. On redelivery:
-
-- same content, flag true → no-op;
-- same content, flag false (crashed after the write) → publish again, then set the flag;
-- different content under the same order ID → permanent failure, `order.rejected` event.
-
-Validation errors are permanent: they produce `order.rejected` and are acknowledged instead of
-cycling until the DLQ. Throttling and timeouts are transient: only those messages are returned
-in `batchItemFailures`.
+Creation and status changes write their event into a retained outbox in the same DynamoDB
+transaction as the order mutation. A scheduled dispatcher publishes pending records and deletes
+successful ones. This removes the dual-write loss window. It permits duplicates and out-of-order
+delivery; versioned event details let consumers detect stale updates. No exactly-once external
+side effects or unconditional end-to-end delivery guarantee is provided. See the
+[order guide](restaurant-orders.md) for finite-retention boundaries and upgrade recovery.
 
 ## Fargate worker
 
@@ -130,8 +129,8 @@ flowchart LR
 | --- | --- |
 | HTTP API instead of REST API | Lower cost, and access logs do not need the account-wide API Gateway CloudWatch role. Trade-off: no request validators, usage plans or WAF association (see roadmap). |
 | IAM auth by default | Secure default for service-to-service calls. Unauthenticated routes need an explicit written reason. |
-| Customer-managed KMS key on notification topics | CloudWatch, EventBridge and Budgets cannot publish to topics encrypted with the AWS-managed SNS key. |
+| Customer-managed KMS key on notification topics | CloudWatch/Budgets have account-bound grants; EventBridge SNS targets use dedicated roles trusted only by this account and bus. |
 | ARM64 Lambda, on-demand DynamoDB, SQS-managed SSE | Cost-aware defaults without giving up encryption. |
-| Data retained by default | `RemovalPolicy.RETAIN` and deletion protection for tables and buckets. Demo examples opt into `DESTROY` explicitly. |
+| Data retained by default | Tables/buckets/queues/event bus/archives are retained; idempotency records and logs have separately documented deletion defaults. Expiry and TTL still apply. |
 | Runtime without third-party deps | Patterns synthesize with no Docker or bundling; the code is small enough to read and test. |
-| No personal data in the order model | Only an opaque `customer_reference`; reduces privacy and compliance scope. |
+| Minimal order fields | Opaque customer references are encouraged; free text and metadata are not PII detection or redaction. |

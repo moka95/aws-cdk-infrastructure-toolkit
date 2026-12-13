@@ -1,0 +1,6 @@
+include AGENTS.md CLAUDE.md CHANGELOG.md CONTRIBUTING.md SECURITY.md requirements-dev.lock
+recursive-include docs *.md
+recursive-include examples *.py
+recursive-include scripts *.py
+recursive-include tests *.py
+exclude CODEX_APPLICATION_DRAFT.md PROFILE_README.example.md

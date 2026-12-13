@@ -26,9 +26,12 @@ def process_sqs_batch(
     *,
     on_permanent_failure: Callable[[dict, Exception], Any] | None = None,
     permanent_errors: tuple[type[Exception], ...] = (PermanentError,),
+    fifo: bool = False,
 ) -> dict:
     failures: list[dict[str, str]] = []
-    for record in event.get("Records", []):
+    records = event.get("Records", [])
+    fifo = fifo or any(r.get("eventSourceARN", "").endswith(".fifo") for r in records)
+    for index, record in enumerate(records):
         message_id = record.get("messageId", "")
         try:
             handle_record(record)
@@ -47,6 +50,11 @@ def process_sqs_batch(
             logger.exception("Transient failure; message will be retried",
                              extra={"message_id": message_id})
             failures.append({"itemIdentifier": message_id})
+        if fifo and failures:
+            # Preserve FIFO order: no later message can succeed before the failed message.
+            failures.extend({"itemIdentifier": r.get("messageId", "")}
+                            for r in records[index + 1:])
+            break
     return {"batchItemFailures": failures}
 
 

@@ -18,7 +18,7 @@ the Lambda runtime code they deploy. Import name: `cdk_toolkit`.
 
 ## Commands
 ```sh
-python3 -m venv .venv && source .venv/bin/activate && pip install -e ".[dev]"
+python3 -m venv .venv && source .venv/bin/activate && pip install --upgrade pip && pip install -r requirements-dev.lock -e ".[dev]"
 export JSII_SILENCE_WARNING_UNTESTED_NODE_VERSION=1   # optional, quiets Node version warnings
 ruff check .
 pytest --cov=cdk_toolkit          # must stay >= 90% coverage

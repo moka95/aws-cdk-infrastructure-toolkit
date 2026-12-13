@@ -1,6 +1,6 @@
 # Construct reference
 
-All constructs validate their inputs at synth time and raise `ValueError` with an explanation.
+Constructs validate common configuration errors at synth time. CDK and AWS still validate additional provider constraints; these checks do not replace sandbox testing.
 Defaults are shown in parentheses.
 
 ## Storage and data
@@ -58,19 +58,18 @@ messages_per_task=100)` adds step scaling and grants consume permissions.
 
 ### `NotificationTopic(scope, id, *, display_name=None, email_addresses=(), encrypted=True)`
 KMS-encrypted (rotating key), TLS-only SNS topic whose key policy and topic policy allow
-CloudWatch, EventBridge and AWS Budgets in the same account to publish. `notify_on(*alarms)`.
+CloudWatch and AWS Budgets in the same account to publish. EventBridge SNS routing uses a dedicated role through `EventBusWithArchive.route_to_topic`. `notify_on(*alarms)`.
 
 ### `ResilientQueue(scope, id, ...)`
 `visibility_timeout_seconds` (180), `max_receive_count` (5), `retention_days` (4),
-`dlq_retention_days` (14, must be ≥ retention), `fifo`, `encryption_key`,
+`dlq_retention_days` (14, must be ≥ retention), `fifo`, `encryption_key`, `removal_policy` (`RETAIN`),
 `max_message_age_alarm_seconds` (900), `alarm_topic`. Alarms: any message in the DLQ, and
 oldest-message age. `add_consumer(fn, batch_size=10, max_batching_window_seconds=0,
 max_concurrency=None)` enables `ReportBatchItemFailures` and **rejects a visibility timeout below
-6× the function timeout**.
+6× the function timeout plus the batching window**. FIFO batches stop after the first retryable failure. Batch sizes above 10 require a nonzero window (standard queues only). Timeout validation requires a `MonitoredFunction`; imported functions expose no timeout configuration here.
 
 ### `EventBusWithArchive(scope, id, *, event_bus_name=None, archive_retention_days=30, alarm_topic=None)`
-`route_to_function`, `route_to_queue`, `route_to_topic` create rules whose targets have retry
-limits, a maximum event age and a shared DLQ with an alarm.
+`route_to_function`, `route_to_queue`, `route_to_topic` create rules whose targets have retry limits, a maximum event age and a shared DLQ with an alarm. Event bus/archive/DLQ default to `removal_policy=RETAIN`. Lambda routes also configure a function-wide asynchronous failure destination when none exists on the unqualified function. An existing async configuration must be reviewed separately; imported/qualified functions may require explicit configuration by their owner. EventBridge delivery success is separate from function execution success.
 
 ### `SecureHttpApi(scope, id, ...)`
 HTTP API with a `$default` stage, throttling (50 rps / burst 100), JSON access logs and a 5xx
@@ -92,7 +91,7 @@ PrivateLink endpoints (billed per AZ-hour). Exposes `.vpc`, `.private_subnets`.
 ### `GitHubOidcDeployRole(scope, id, *, repository, branches=("main",), environments=(), ...)`
 Creates the GitHub OIDC provider (or reuses `oidc_provider_arn`) and a role whose trust policy
 pins the audience and exact `sub` claims (no wildcards). The role can only assume
-`cdk-<qualifier>-*` bootstrap roles. Session length is 1 hour by default.
+`cdk-<qualifier>-{deploy,file-publishing,image-publishing,lookup}-role-<account>-*` bootstrap roles. Bootstrap deployment permissions can be effectively administrative; this is a privileged CI identity, not a sandbox. Branch and environment subjects are alternatives (OR), not cumulative requirements. To require an environment only, pass `branches=[]`. Session length is 1 hour by default.
 
 ### `CostBudget(scope, id, *, monthly_limit_usd, email_addresses=(), topic=None, ...)`
 Monthly cost budget with actual-spend alerts at 50/80/100% and a forecast alert at 100%. At most 10
@@ -103,7 +102,7 @@ emails and 5 notifications (AWS limits). Budgets alert; they do not stop spendin
 - `apply_standard_tags(scope, *, project, environment, owner, cost_center=None)`
 - `add_guardrails(scope, *, production=False)`: hourly-cost warnings; with `production=True`,
   synthesis fails if a stateful resource (bucket, table, KMS key, secret, …) would be deleted with
-  the stack.
+  the stack or on update replacement.
 - `add_cdk_nag(app)`: AWS Solutions rule pack as a CDK validation plugin (needs the `nag` extra).
 
 ## Runtime (`cdk_toolkit.runtime`)
@@ -118,3 +117,10 @@ emails and 5 notifications (AWS limits). Budgets alert; they do not stop spendin
 | `events` | `EventPublisher(bus, source).publish(detail_type, detail)` |
 | `http` | `raw_body`, `json_body`, `headers`, `route_key`, `json_response` |
 | `secrets` | `SecretCache(ttl_seconds=300).get(secret_id)` |
+
+## Pattern behavior in 0.2.1
+
+`RestaurantOrderPipeline` exposes `.outbox` and `.outbox_dispatcher`; status/creation events are
+asynchronous, normally dispatched each minute, with stable event IDs and order versions.
+`ShopifyWebhookIngestion(deduplicate_payloads=False)` optionally deduplicates exact bodies;
+see the guide for the legitimate-identical-event tradeoff and unsigned-header limitations.

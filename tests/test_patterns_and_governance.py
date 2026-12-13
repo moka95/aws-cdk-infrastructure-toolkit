@@ -169,3 +169,42 @@ def test_examples_synthesize_and_pass_cdk_nag(example, monkeypatch):
     templates = list(Path(assemblies[0].directory).glob("*.template.json"))
     assert templates, f"{example} produced no CloudFormation template"
     assert os.path.getsize(templates[0]) > 500
+
+
+def test_production_safety_checks_update_replacement_policy(stack):
+    from aws_cdk import CfnDeletionPolicy
+
+    table = SecureTable(stack, "Table")
+    table.table.node.default_child.cfn_options.update_replace_policy = CfnDeletionPolicy.DELETE
+    add_guardrails(stack, production=True)
+    Annotations.from_stack(stack).has_error("*", Match.string_like_regexp("on replacement"))
+
+
+def test_outbox_is_retained_durable_scheduled_and_uses_scoped_permissions(stack):
+    RestaurantOrderPipeline(stack, "Orders")
+    template = Template.from_stack(stack)
+    template.has_resource_properties("AWS::Events::Rule", {"ScheduleExpression": "rate(1 minute)"})
+    tables = template.find_resources("AWS::DynamoDB::Table")
+    assert len(tables) == 2
+    assert all(t["DeletionPolicy"] == "Retain" for t in tables.values())
+    outbox = next(t for name, t in tables.items() if "Outbox" in name)
+    assert "TimeToLiveSpecification" not in outbox["Properties"]
+    policies = template.find_resources("AWS::IAM::Policy")
+    api_policy = next(p for name, p in policies.items() if "ApiHandler" in name)
+    statements = api_policy["Properties"]["PolicyDocument"]["Statement"]
+    actions = {a for st in statements for a in
+               (st["Action"] if isinstance(st["Action"], list) else [st["Action"]])}
+    assert "events:PutEvents" not in actions
+    assert "dynamodb:DeleteItem" not in actions
+    assert {"dynamodb:GetItem", "dynamodb:UpdateItem", "dynamodb:PutItem"} <= actions
+    processor_policy = next(p for name, p in policies.items() if "Processor" in name)
+    proc_actions = {a for st in processor_policy["Properties"]["PolicyDocument"]["Statement"]
+                    for a in (st["Action"] if isinstance(st["Action"], list) else [st["Action"]])}
+    assert "dynamodb:UpdateItem" in proc_actions  # Required for legacy outbox recovery.
+    assert "dynamodb:DeleteItem" not in proc_actions
+
+
+@pytest.mark.parametrize("topic", ["orders", "orders/create\n", "bad,orders/create"])
+def test_shopify_pattern_rejects_invalid_allowlisted_topics(stack, topic):
+    with pytest.raises(ValueError, match="topic"):
+        ShopifyWebhookIngestion(stack, "Shopify", allowed_topics=[topic])

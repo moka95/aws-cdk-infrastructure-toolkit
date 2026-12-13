@@ -11,10 +11,11 @@ Thanks for your interest! Bug reports, documentation fixes and focused improveme
 
 ```sh
 python3 -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"
+pip install --upgrade pip
+pip install -r requirements-dev.lock -e ".[dev]"
 ```
 
-Node.js 20+ is required by the CDK's jsii runtime. No AWS credentials are needed.
+Node.js 22+ is required by the CDK's jsii runtime. No AWS credentials are needed.
 
 ## Checks (all must pass)
 

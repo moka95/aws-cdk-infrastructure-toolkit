@@ -134,7 +134,8 @@ class FargateWorkerService(Construct):
                 period=Duration.minutes(1), statistic="max"),
             scaling_steps=[
                 appscaling.ScalingInterval(upper=0, change=-1),
-                appscaling.ScalingInterval(lower=1, change=+1),
+                *([appscaling.ScalingInterval(lower=1, change=+1)]
+                  if messages_per_task > 1 else []),
                 appscaling.ScalingInterval(lower=messages_per_task, change=+2),
             ],
             adjustment_type=appscaling.AdjustmentType.CHANGE_IN_CAPACITY,
