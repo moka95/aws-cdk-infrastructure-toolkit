@@ -109,7 +109,26 @@ def test_run_once_raises_when_in_progress(store):
         store.run_once("k", lambda: "never")
 
 
+class _AtomicClient:
+    """moto's in-memory DynamoDB is not atomic across threads; real DynamoDB conditional writes
+    are. Serialize calls to emulate that guarantee so the test checks our claim logic."""
+
+    def __init__(self, client):
+        self._client = client
+        self._lock = threading.Lock()
+
+    def __getattr__(self, name):
+        method = getattr(self._client, name)
+
+        def call(**kwargs):
+            with self._lock:
+                return method(**kwargs)
+
+        return call
+
+
 def test_concurrent_claims_have_exactly_one_winner(store):
+    store._client = _AtomicClient(store.client)
     results = []
     barrier = threading.Barrier(8)
 
