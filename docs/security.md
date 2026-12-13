@@ -84,3 +84,18 @@ tenant authorization and retained-resource costs for your workload.
 CDK also generates a VPC default-security-group custom-resource Lambda. Its provider role uses
 AWSLambdaBasicExecutionRole for logs and explicit security-group edit permissions scoped to the
 VPC default group. It is separate from toolkit handler roles and appears in the policy inventory.
+
+## Repository and publishing protection
+
+`main` requires a pull request, resolved review conversations, an up-to-date branch and all five
+GitHub Actions CI jobs (Python 3.11/3.12/3.13, security scans, build/clean install). Direct pushes,
+force pushes and branch deletion are blocked, including for the owner. External review is not
+mandatory while the repository has only one maintainer; CI still gates every merge.
+
+Version tags matching `v*` can be created only by the owner and cannot be updated or deleted under
+the active tag rules. New GitHub release publication waits for owner approval in the `release`
+environment, restricted to version tags. The `pypi` environment also requires owner approval and
+accepts workflow runs from `main` only; its workflow separately validates the selected version tag.
+Self-approval is permitted so the sole maintainer can complete a release. These settings protect
+future workflow runs using this configuration; repository admins can still edit the settings.
+Configuring these gates does not publish a new package or configure the PyPI trusted publisher.
