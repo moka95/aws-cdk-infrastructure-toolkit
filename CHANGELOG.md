@@ -4,6 +4,12 @@ All notable changes are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/) (0.x: minor versions may contain breaking changes).
 
+## Unreleased
+
+### Security
+- Require owner approval before GitHub release publication, and document main-branch CI/PR
+  enforcement, immutable owner-created version tags and protected publishing environments.
+
 ## [0.2.1] - 2026-12-13
 
 ### Fixed

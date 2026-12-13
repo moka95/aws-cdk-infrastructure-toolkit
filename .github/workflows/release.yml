@@ -51,6 +51,7 @@ jobs:
 
   github-release:
     needs: build
+    environment: release
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
