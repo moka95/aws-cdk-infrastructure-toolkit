@@ -1,0 +1,80 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cdk-infrastructure-toolkit"
+version = "0.2.0"
+description = "Security-conscious, cost-aware AWS CDK (Python) constructs plus tested Lambda runtime code for Shopify webhooks, restaurant orders and idempotent event processing"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Mohamad Karakeh" }]
+keywords = ["aws", "aws-cdk", "cdk", "infrastructure-as-code", "serverless", "shopify", "webhooks", "idempotency", "eventbridge", "security"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Libraries",
+  "Topic :: System :: Systems Administration",
+  "Typing :: Typed",
+]
+dependencies = ["aws-cdk-lib>=2.200,<3", "constructs>=10,<11"]
+
+[project.optional-dependencies]
+nag = ["cdk-nag>=3.1,<4"]
+dev = [
+  "cdk-nag>=3.1,<4",
+  "pytest>=8,<10",
+  "pytest-cov>=5,<8",
+  "moto[dynamodb,s3,sqs,events,secretsmanager]>=5.1,<6",
+  "boto3>=1.35,<2",
+  "ruff>=0.9,<1",
+  "bandit>=1.8,<2",
+  "pip-audit>=2.7,<3",
+  "build>=1,<2",
+  "twine>=6,<7",
+]
+
+[project.urls]
+Homepage = "https://github.com/moka95/aws-cdk-infrastructure-toolkit"
+Documentation = "https://github.com/moka95/aws-cdk-infrastructure-toolkit/tree/main/docs"
+Issues = "https://github.com/moka95/aws-cdk-infrastructure-toolkit/issues"
+Changelog = "https://github.com/moka95/aws-cdk-infrastructure-toolkit/blob/main/CHANGELOG.md"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+cdk_toolkit = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.coverage.run]
+source = ["cdk_toolkit"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 90
+show_missing = true
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "RUF", "N", "C4", "PT"]
+ignore = ["RUF022"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "N803", "PT011", "B017", "PT012", "RUF012", "PT006", "PT018"]
+
+[tool.bandit]
+exclude_dirs = ["tests", ".venv", "cdk.out"]

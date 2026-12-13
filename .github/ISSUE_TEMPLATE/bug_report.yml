@@ -1,0 +1,21 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "Do not include credentials, real shop domains or customer data. Report security issues privately (see SECURITY.md)."
+  - type: input
+    id: version
+    attributes: {label: Toolkit version, placeholder: "0.2.0"}
+    validations: {required: true}
+  - type: input
+    id: env
+    attributes: {label: "Python / aws-cdk-lib / Node.js versions"}
+  - type: textarea
+    id: what
+    attributes: {label: "What happened and what did you expect?"}
+    validations: {required: true}
+  - type: textarea
+    id: repro
+    attributes: {label: "Minimal reproduction (synthetic data)", render: python}

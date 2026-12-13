@@ -1,0 +1,15 @@
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      aws-cdk:
+        patterns: ["aws-cdk-lib", "constructs", "cdk-nag"]
+      dev-tools:
+        patterns: ["pytest*", "ruff", "bandit", "pip-audit", "moto*", "boto3", "build", "twine"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
